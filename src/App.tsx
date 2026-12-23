@@ -133,6 +133,17 @@ export const App: React.FC = () => {
     Record<string, MediaSourceInfo>
   >({});
   const [ytDlpAvailable, setYtDlpAvailable] = useState(false);
+  const [serverCapabilities, setServerCapabilities] = useState<{
+    ffmpegReady: boolean;
+    ytDlpAvailable: boolean;
+    geminiConfigured: boolean;
+    youtubeApiConfigured: boolean;
+  }>({
+    ffmpegReady: false,
+    ytDlpAvailable: false,
+    geminiConfigured: false,
+    youtubeApiConfigured: false,
+  });
   const [importingUrl, setImportingUrl] = useState(false);
   const [autopilotRunning, setAutopilotRunning] = useState(false);
   const [autopilotStatus, setAutopilotStatus] = useState<string | null>(null);
@@ -453,6 +464,12 @@ export const App: React.FC = () => {
         if (healthRes.ok) {
           const h = await healthRes.json();
           setYtDlpAvailable(Boolean(h.ytDlpAvailable));
+          setServerCapabilities({
+            ffmpegReady: Boolean(h.ffmpegReady),
+            ytDlpAvailable: Boolean(h.ytDlpAvailable),
+            geminiConfigured: Boolean(h.geminiConfigured),
+            youtubeApiConfigured: Boolean(h.youtubeApiConfigured),
+          });
         }
       } catch {
         // Ignore transient health error
@@ -2256,6 +2273,7 @@ export const App: React.FC = () => {
         onRegisterTunnel={handleRegisterBridgeTunnel}
         onRefreshStatus={refreshBridgeStatus}
         onTestBridge={handleTestTermuxBridge}
+        serverCapabilities={serverCapabilities}
       />
     </div>
   );

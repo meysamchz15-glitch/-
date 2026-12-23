@@ -31,6 +31,7 @@ import {
   generatePairingCode,
   getIranPeakWindowInfo,
   isDisallowedIpAddress,
+  isValidCloudflareTunnelHostname,
   normalizeAndExtractBridgeTunnelUrl,
   parseCropDetectBox,
   parseSafeExternalVideoUrl,
@@ -593,9 +594,14 @@ test('validateBridgeTunnelUrl & generatePairingCode enforce HTTPS non-private UR
   const code = generatePairingCode();
   assert.equal(code.length, 6);
   assert.match(code, /^[A-Z2-9]{6}$/);
+  assert.equal(isValidCloudflareTunnelHostname('phone-name.trycloudflare.com'), true);
+  assert.equal(isValidCloudflareTunnelHostname('example.com'), false);
+  assert.equal(isValidCloudflareTunnelHostname('phone-name.trycloudflare.com.evil.example'), false);
 
   assert.equal(validateBridgeTunnelUrl('https://soheil-phone.trycloudflare.com/').ok, true);
   assert.equal(validateBridgeTunnelUrl('http://soheil-phone.trycloudflare.com').ok, false);
+  assert.equal(validateBridgeTunnelUrl('https://example.com').ok, false);
+  assert.equal(validateBridgeTunnelUrl('https://evil.trycloudflare.com.evil.example').ok, false);
   assert.equal(validateBridgeTunnelUrl('https://127.0.0.1:8080').ok, false);
   assert.equal(validateBridgeTunnelUrl('https://192.168.1.50').ok, false);
   assert.equal(validateBridgeTunnelUrl('https://tracker-ports-').ok, false);
