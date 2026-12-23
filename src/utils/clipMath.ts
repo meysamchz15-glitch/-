@@ -1910,18 +1910,16 @@ function stripInvisibleChars(raw: string): string {
   return raw.replace(/[\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g, '');
 }
 
-function isValidPublicHostname(host: string): boolean {
+export function isValidCloudflareTunnelHostname(host: string): boolean {
   if (!host || !host.includes('.')) return false;
   if (host.startsWith('.') || host.endsWith('.') || host.includes('..')) return false;
   const labels = host.split('.');
-  if (labels.length < 2) return false;
-  const tld = labels[labels.length - 1];
-  if (!/^[a-z]{2,}$/.test(tld)) return false;
-  return labels.every(
-    (label) =>
-      label.length >= 1 &&
-      label.length <= 63 &&
-      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)
+  return (
+    labels.length === 3 &&
+    labels[1] === 'trycloudflare' &&
+    labels[2] === 'com' &&
+    /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(labels[0]) &&
+    labels[0].length <= 63
   );
 }
 
@@ -1974,7 +1972,8 @@ export function normalizeAndExtractBridgeTunnelUrl(
     };
   }
 
-  // Priority 3: Check if user pasted another valid HTTPS URL (with optional extra whitespace wrapped across lines)
+  // Priority 3: Check if user pasted another valid trycloudflare HTTPS URL
+  // (with optional extra whitespace wrapped across lines).
   const genericHttpsMatch = cleaned
     .replace(/[\r\n\t]+/g, '')
     .match(/https:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[^\s"'<>]*)?/i);
@@ -2032,7 +2031,7 @@ export function validateBridgeTunnelUrl(
   ) {
     return { ok: false, error: 'آدرس تانل نباید به شبکه محلی یا IP خصوصی اشاره کند.' };
   }
-  if (!isValidPublicHostname(host)) {
+  if (!isValidCloudflareTunnelHostname(host)) {
     return {
       ok: false,
       error:

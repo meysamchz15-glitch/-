@@ -43,6 +43,7 @@ import {
   extractClientYouTubeId,
   generatePairingCode,
   isDisallowedIpAddress,
+  isValidCloudflareTunnelHostname,
   normalizeAndExtractBridgeTunnelUrl,
   parseSafeExternalVideoUrl,
   validateBridgeTunnelUrl,
@@ -368,6 +369,14 @@ if [ "$NEED_PKG" -eq 1 ]; then
 else
   echo "=== All dependencies ready (fast boot) ==="
 fi
+
+for bin in node ffmpeg yt-dlp cloudflared; do
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    echo "ERROR: Required Termux dependency '$bin' is missing."
+    echo "Run 'pkg update -y' and 'pkg install -y nodejs ffmpeg python curl yt-dlp cloudflared' manually."
+    exit 1
+  fi
+done
 
 mkdir -p ~/soheil-bridge
 cat <<'EOF' > ~/soheil-bridge/bridge.mjs
@@ -1232,6 +1241,9 @@ async function assertPublicExternalHost(
     throw new Error(
       `دامنه «${host}» ناقص یا نامعتبر است. مطمئن شوید کل لینک از https:// تا انتهای .trycloudflare.com کپی شده باشد.`
     );
+  }
+  if (!isValidCloudflareTunnelHostname(host)) {
+    throw new Error('فقط تانل‌های Cloudflare Quick Tunnel با دامنه .trycloudflare.com مجاز هستند.');
   }
   let records = await dns.lookup(host, { all: true }).catch(() => []);
   if (records.length === 0) {

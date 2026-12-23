@@ -47,6 +47,12 @@ interface MobileCaptureModalProps {
     tunnelUrl?: string;
     healthCheck?: BridgeHealthCheck;
   } | null>;
+  serverCapabilities?: {
+    ffmpegReady: boolean;
+    ytDlpAvailable: boolean;
+    geminiConfigured: boolean;
+    youtubeApiConfigured: boolean;
+  };
 }
 
 export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
@@ -63,6 +69,7 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
   onRegisterTunnel,
   onRefreshStatus,
   onTestBridge,
+  serverCapabilities,
 }) => {
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedOffline, setCopiedOffline] = useState(false);
@@ -294,6 +301,22 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
+
+        {serverCapabilities &&
+          (!serverCapabilities.ffmpegReady ||
+            !serverCapabilities.ytDlpAvailable ||
+            !serverCapabilities.geminiConfigured ||
+            !serverCapabilities.youtubeApiConfigured) && (
+            <div
+              role="status"
+              className="border-b border-amber-500/30 bg-amber-500/10 px-5 py-2.5 text-[11px] leading-relaxed text-amber-100"
+            >
+              {!serverCapabilities.ffmpegReady && <div>سرور فعلاً FFmpeg ندارد؛ مسیر رندر سرور غیرفعال است.</div>}
+              {!serverCapabilities.ytDlpAvailable && <div>سرور فعلاً yt-dlp ندارد؛ دانلود از Termux یا YTDLnis استفاده خواهد شد.</div>}
+              {!serverCapabilities.geminiConfigured && <div>کلید Gemini تنظیم نشده است؛ دستیار هوشمند تا تنظیم کلید غیرفعال است.</div>}
+              {!serverCapabilities.youtubeApiConfigured && <div>کلید YouTube API تنظیم نشده است؛ شکار کانال ممکن است محدود باشد.</div>}
+            </div>
+          )}
 
         {/* Body */}
         <div className="p-5 space-y-5 max-h-[80vh] overflow-y-auto">
