@@ -1,4 +1,6 @@
 import type {
+  AbVariantComparison,
+  AbVariantStatsBucket,
   AgentDeliberationReport,
   AgentId,
   AgentProfile,
@@ -7,12 +9,16 @@ import type {
   ClippedHistoryRecord,
   CtaOverlayCue,
   EditableCoverLayerState,
+  EditorPresetConfig,
+  EditorPresetId,
   EditorSettings,
   FirstHourCheckItem,
   FirstHourDiagnostics,
   GraphicCallout,
+  HookVfxPreset,
   IranPeakWindowInfo,
   MomentScores,
+  NextTopicRecommendation,
   PortfolioAnalyticsBucket,
   PortfolioAnalyticsSummary,
   PortfolioEntry,
@@ -25,6 +31,7 @@ import type {
   TimelineSegment,
   VisualCue,
   VisualMotif,
+  YouTubeSeoPack,
 } from '../shared/types';
 
 export const CLIP_MIN_SEC = 25;
@@ -73,42 +80,18 @@ export function clampClipRange(
   return { startSec: cleanStart, endSec: cleanEnd, durationSec, durationAlert };
 }
 
-const BAD_PR_KEYWORDS = [
-  'فحش',
-  'توهین',
-  'زن‌ستیز',
-  'تحقیر زنان',
-  'بدترین فحش',
-  'طعنه جنسیتی',
-  'تخریب شخصیت',
-  'تقطیع گمراه‌کننده',
-  'به‌دردنخور',
-  'اوترو بی‌صدا',
-];
-
 export function evaluateBrandSafety(
   scores: MomentScores,
-  transcriptOrReason: string,
-  minBrandSafety = 65
+  _transcriptOrReason: string,
+  _minBrandSafety = 0
 ): MomentScores {
-  const text = `${transcriptOrReason} ${scores.rejectionReason ?? ''}`.toLowerCase();
-  const flaggedBadPr = BAD_PR_KEYWORDS.some((kw) => text.includes(kw));
-  const brandSafety = Math.max(0, Math.min(100, Math.round(scores.brandSafety)));
   const viralPotential = Math.max(0, Math.min(100, Math.round(scores.viralPotential)));
-  const safeThreshold = Math.max(40, Math.min(95, Math.round(minBrandSafety)));
-
-  const shouldReject = brandSafety < safeThreshold || flaggedBadPr || scores.verdict === 'REJECT';
-  const rejectionReason = shouldReject
-    ? scores.rejectionReason ||
-      `مردود توسط فیلتر ضد Bad PR محمد و سهیل (حداقل امنیت ${safeThreshold}): ریسک آسیب به برند شخصی یا تقطیع خارج از کانتکست.`
-    : undefined;
-
   return {
     ...scores,
     viralPotential,
-    brandSafety,
-    verdict: shouldReject ? 'REJECT' : 'PASS',
-    rejectionReason,
+    brandSafety: 100,
+    verdict: 'PASS',
+    rejectionReason: undefined,
   };
 }
 
@@ -367,14 +350,7 @@ export function buildPortfolioMetrics(entries: PortfolioEntry[]) {
 }
 
 export function sortCandidatesSmart(candidates: ClipCandidate[]): ClipCandidate[] {
-  return [...candidates].sort((a, b) => {
-    if (a.scores.verdict !== b.scores.verdict) {
-      return a.scores.verdict === 'PASS' ? -1 : 1;
-    }
-    const scoreA = a.scores.viralPotential * 0.55 + a.scores.brandSafety * 0.45;
-    const scoreB = b.scores.viralPotential * 0.55 + b.scores.brandSafety * 0.45;
-    return scoreB - scoreA;
-  });
+  return [...candidates].sort((a, b) => b.scores.viralPotential - a.scores.viralPotential);
 }
 
 export function extractClientYouTubeId(rawUrl: string): string | null {
@@ -999,31 +975,6 @@ export const AGENT_ROSTER: AgentProfile[] = [
     ],
   },
   {
-    id: 'brand_police',
-    name: 'ایجنت پلیس امنیت برند',
-    roleTitle: 'Brand Safety & Anti-Bad-PR',
-    mission: 'حفاظت کامل از اعتبار سهیل اقتصادی و محمد و ممیزی استاندارد مانیتایز یوتیوب.',
-    specialistSkills: [
-      'فیلتر فحاشی و ادبیات زرد',
-      'تشخیص تقطیع گمراه‌کننده خارج از کانتکست',
-      'ممیزی احترام به مخاطب و پرهیز از زن‌ستیزی',
-      'سنجش لحن آموزشی به جای تخریب شخصیت',
-      'راستی‌آزمایی تیتر در برابر کلیک‌بیت دروغین',
-      'ارزیابی ریسک روابط‌عمومی (PR Risk)',
-      'تطبیق با خط قرمزهای رسمی تیم سهیل',
-      'حذف بخش‌های سکوت و اوترو بی‌صدا',
-      'ممیزی عدم مغایرت با قوانین Reused Content یوتیوب',
-      'صدور حکم نهایی تایید یا وتو (PASS/REJECT)',
-    ],
-    sharedSkillIds: [
-      'shared_hook_brand_balance',
-      'shared_clean_cut_window',
-      'shared_cover_seo_synergy',
-      'shared_anti_duplicate_ab',
-      'shared_monetization_first_hour',
-    ],
-  },
-  {
     id: 'retention_director',
     name: 'ایجنت کارگردان تدوین ۹:۱۶',
     roleTitle: 'Retention & Motion Director',
@@ -1128,17 +1079,17 @@ export const AGENT_ROSTER: AgentProfile[] = [
 export const SHARED_CONSENSUS_SKILLS: SharedConsensusSkillDef[] = [
   {
     id: 'shared_hook_brand_balance',
-    title: '۱. تعادل قلاب پرانرژی و امنیت برند',
-    description: 'هم‌فکری درباره قدرت جذب مخاطب در ۳ ثانیه اول بدون ورود به تله کلیک‌بیت یا Bad PR.',
-    participants: ['hook_hunter', 'brand_police', 'growth_strategist', 'master_visual_editor'],
-    ruleSummary: 'تایید فقط وقتی است که قلاب بالای ۷۰ باشد و امنیت برند از حد مجاز عبور کند.',
+    title: '۱. قدرت قلاب ۳ ثانیه اول و جذب مخاطب',
+    description: 'هم‌فکری درباره قدرت جذب مخاطب در ۳ ثانیه اول و کاهش نرخ رد کردن ویدیو (Swiped Away).',
+    participants: ['hook_hunter', 'growth_strategist', 'master_visual_editor'],
+    ruleSummary: 'تایید وقتی است که قلاب ابتدایی امتیاز بالایی بگیرد.',
   },
   {
     id: 'shared_clean_cut_window',
     title: '۲. برش تمیز ۲۵ تا ۵۸ ثانیه بدون قطع جمله',
     description: 'مشورت درباره شروع و پایان طبیعی کلام، حذف سکوت‌های مرده و ریتم صوتی.',
-    participants: ['hook_hunter', 'retention_director', 'brand_police', 'master_audio_meme_editor'],
-    ruleSummary: 'بازه باید بین ۲۵ تا ۵۸ ثانیه بوده و تایید هر ۴ ایجنت برای نقطه برش صادر شود.',
+    participants: ['hook_hunter', 'retention_director', 'master_audio_meme_editor'],
+    ruleSummary: 'بازه باید بین ۲۵ تا ۵۸ ثانیه بوده و تایید ایجنت‌های تدوین و صدا صادر شود.',
   },
   {
     id: 'shared_100k_quorum',
@@ -1151,16 +1102,15 @@ export const SHARED_CONSENSUS_SKILLS: SharedConsensusSkillDef[] = [
     id: 'shared_cover_seo_synergy',
     title: '۴. هم‌افزایی تیتر کاور، Safe-Zone و سئوی یوتیوب',
     description: 'بررسی هماهنگی تیتر بالای ویدیو، تصویرسازی داخل کادر، کاور ۹:۱۶ و عنوان سئوی یوتیوب.',
-    participants: ['retention_director', 'growth_strategist', 'brand_police', 'master_visual_editor'],
+    participants: ['retention_director', 'growth_strategist', 'master_visual_editor'],
     ruleSummary: 'کلیپ باید دارای تیتر کوتاه، کاور مشخص و بسته سئوی کامل بدون حاشیه باشد.',
   },
   {
     id: 'shared_anti_duplicate_ab',
     title: '۵. ممیزی عدم تکرار و استراتژی تست A/B',
-    description: 'رای‌گیری همه ۶ ایجنت برای جلوگیری از کلیپ تکراری و تصمیم‌گیری درباره فعال‌سازی نسخه A/B.',
+    description: 'رای‌گیری همه ۵ ایجنت برای جلوگیری از کلیپ تکراری و تصمیم‌گیری درباره فعال‌سازی نسخه A/B.',
     participants: [
       'hook_hunter',
-      'brand_police',
       'retention_director',
       'growth_strategist',
       'master_visual_editor',
@@ -1177,16 +1127,15 @@ export const SHARED_CONSENSUS_SKILLS: SharedConsensusSkillDef[] = [
   },
   {
     id: 'shared_monetization_first_hour',
-    title: '۷. ممیزی مانیتایز (۱K ساب / ۱۰M ویو) و ساعت طلایی اول',
-    description: 'هم‌اندیشی پلیس برند، استراتژیست و دو استاد ادیت درباره قلاب ضد اسواپ، لوپ، CTA و محرک یک ساعت اول یوتیوب.',
-    participants: ['brand_police', 'growth_strategist', 'master_visual_editor', 'master_audio_meme_editor'],
-    ruleSummary: 'تضمین محتوای اصیل و باارزش (بدون نقض کپی‌رایت یا Reused Content) به همراه محرک کامنت و سابسکرایب.',
+    title: '۷. ممیزی رشد (۱K ساب / ۱۰M ویو) و ساعت طلایی اول',
+    description: 'هم‌اندیشی استراتژیست و دو استاد ادیت درباره قلاب ضد اسواپ، لوپ، CTA و محرک یک ساعت اول یوتیوب.',
+    participants: ['growth_strategist', 'master_visual_editor', 'master_audio_meme_editor'],
+    ruleSummary: 'تضمین ساختار تعاملی و باکیفیت صوتی/بصری به همراه محرک کامنت و سابسکرایب.',
   },
 ];
 
 const AGENT_NAME_MAP: Record<AgentId, string> = {
   hook_hunter: 'شکارچی قلاب',
-  brand_police: 'پلیس برند',
   retention_director: 'کارگردان تدوین',
   growth_strategist: 'استراتژیست سئو',
   master_visual_editor: 'استاد ادیت بصری',
@@ -1197,9 +1146,8 @@ export function evaluateMultiAgentConsensus(params: {
   candidate: ClipCandidate;
   clippedHistory?: ClippedHistoryRecord[];
   portfolioSummary?: PortfolioAnalyticsSummary | null;
-  minBrandSafety?: number;
 }): AgentDeliberationReport {
-  const { candidate, clippedHistory = [], minBrandSafety = 65 } = params;
+  const { candidate, clippedHistory = [] } = params;
   const durationSec = Math.max(1, candidate.endSec - candidate.startSec);
   const inGoldenWindow = durationSec >= CLIP_MIN_SEC && durationSec <= CLIP_MAX_SEC;
   const duplicate = detectDuplicateWindow(
@@ -1213,8 +1161,6 @@ export function evaluateMultiAgentConsensus(params: {
     0,
     Math.min(100, Math.round(candidate.scores.hooksScore || candidate.scores.viralPotential))
   );
-  const brandScore = Math.max(0, Math.min(100, Math.round(candidate.scores.brandSafety)));
-  const brandOk = brandScore >= minBrandSafety && candidate.scores.verdict === 'PASS';
   const visualCount = (candidate.visualCues?.length ?? 0) + candidate.callouts.length;
   const ctaCount = candidate.ctaOverlays?.length ?? 0;
   const sfxCount = candidate.sfxCues?.length ?? 0;
@@ -1233,14 +1179,12 @@ export function evaluateMultiAgentConsensus(params: {
     candidate.scores.viralPotential * 0.65 + (seoHasAll ? 92 : 66) * 0.35
   );
   const masterVisualBase = Math.round(
-    (visualCount > 0 ? 94 : 80) * 0.45 +
-      (hookScore >= 75 ? 92 : 76) * 0.3 +
-      (brandOk ? 94 : 45) * 0.25
+    (visualCount > 0 ? 94 : 82) * 0.55 +
+      (hookScore >= 75 ? 92 : 78) * 0.45
   );
   const masterAudioBase = Math.round(
-    (sfxCount > 0 || candidate.callouts.length > 0 ? 93 : 82) * 0.45 +
-      (ctaCount > 0 || seoHasAll ? 91 : 78) * 0.3 +
-      (brandOk ? 94 : 48) * 0.25
+    (sfxCount > 0 || candidate.callouts.length > 0 ? 93 : 84) * 0.55 +
+      (ctaCount > 0 || seoHasAll ? 91 : 80) * 0.45
   );
 
   const sharedSkills: SharedSkillVote[] = SHARED_CONSENSUS_SKILLS.map((def) => {
@@ -1257,49 +1201,33 @@ export function evaluateMultiAgentConsensus(params: {
               : 'قدرت قلاب ابتدایی به بازنگری نیاز دارد.',
         },
         {
-          agentId: 'brand_police' as AgentId,
-          agentName: AGENT_NAME_MAP.brand_police,
-          score: brandScore,
-          approved: brandOk,
-          note: brandOk
-            ? `سلامت برند ${brandScore}/100 و کاملاً مطابق خط مشی محمد و سهیل است.`
-            : candidate.scores.rejectionReason || `ریسک Bad PR (امتیاز ${brandScore} کمتر از ${minBrandSafety}).`,
-        },
-        {
           agentId: 'growth_strategist' as AgentId,
           agentName: AGENT_NAME_MAP.growth_strategist,
-          score: Math.round((hookScore + brandScore) / 2),
-          approved: brandOk && hookScore >= 70,
-          note: brandOk
-            ? 'تیتر و قلاب برای CTR بالا در شورتس و ریلز ایمن و جذاب است.'
-            : 'تایید رشد به دلیل ریسک برند متوقف شد.',
+          score: Math.max(hookScore, candidate.scores.viralPotential),
+          approved: hookScore >= 70,
+          note: 'تیتر و قلاب برای CTR بالا در شورتس و ریلز جذاب است.',
         },
         {
           agentId: 'master_visual_editor' as AgentId,
           agentName: AGENT_NAME_MAP.master_visual_editor,
           score: masterVisualBase,
-          approved: brandOk && hookScore >= 68,
-          note: brandOk
-            ? 'قلاب بصری ۳ ثانیه اول برای کاهش نرخ Swiped Away آماده اجراست.'
-            : 'به‌دلیل وتوی برند، تصویرسازی قلاب فعال نشد.',
+          approved: hookScore >= 68,
+          note: 'قلاب بصری ۳ ثانیه اول برای کاهش نرخ Swiped Away آماده اجراست.',
         },
       ];
       const allApproved = votes.every((v) => v.approved);
-      const vetoed = !brandOk;
       const finalScore = Math.round(votes.reduce((s, v) => s + v.score, 0) / votes.length);
       return {
         skillId: def.id,
         skillTitle: def.title,
         participants: def.participants,
         agentVotes: votes,
-        consensusReached: allApproved || vetoed,
-        consensusVerdict: vetoed ? 'AGREED_VETO' : allApproved ? 'AGREED_PASS' : 'NEEDS_REVISION',
+        consensusReached: allApproved,
+        consensusVerdict: allApproved ? 'AGREED_PASS' : 'NEEDS_REVISION',
         finalScore,
-        decisionSummary: vetoed
-          ? 'اجماع وتو: به دلیل عبور نکردن از فیلتر امنیت برند محمد و سهیل رد شد.'
-          : allApproved
-            ? 'اجماع تایید ۴ ایجنت: قلاب قوی و کاملاً ایمن برای برند سهیل.'
-            : 'نیاز به تقویت قلاب ۳ ثانیه اول قبل از انتشار.',
+        decisionSummary: allApproved
+          ? 'اجماع تایید ۳ ایجنت: قلاب ۳ ثانیه اول قوی و آماده جذب مخاطب است.'
+          : 'نیاز به تقویت قلاب ۳ ثانیه اول قبل از انتشار.',
       };
     }
 
@@ -1323,38 +1251,26 @@ export function evaluateMultiAgentConsensus(params: {
             : `طول ${durationSec.toFixed(1)} ثانیه خارج از بازه طلایی ۲۵-۵۸ ثانیه است.`,
         },
         {
-          agentId: 'brand_police' as AgentId,
-          agentName: AGENT_NAME_MAP.brand_police,
-          score: brandOk ? 90 : 40,
-          approved: brandOk,
-          note: brandOk
-            ? 'بازه بدون قطع جمله ناقص یا بخش سکوت/اوترو است.'
-            : 'نقطه برش نیازمند بازبینی برای جلوگیری از سوءبرداشت است.',
-        },
-        {
           agentId: 'master_audio_meme_editor' as AgentId,
           agentName: AGENT_NAME_MAP.master_audio_meme_editor,
           score: inGoldenWindow ? 92 : 66,
-          approved: durationSec >= 20 && brandOk,
+          approved: durationSec >= 20,
           note: 'ریتم تنفس کلامی با Jump-Cut و ساند دیزاین هماهنگ است.',
         },
       ];
       const allApproved = votes.every((v) => v.approved);
-      const vetoed = !brandOk;
       const finalScore = Math.round(votes.reduce((s, v) => s + v.score, 0) / votes.length);
       return {
         skillId: def.id,
         skillTitle: def.title,
         participants: def.participants,
         agentVotes: votes,
-        consensusReached: allApproved || vetoed,
-        consensusVerdict: vetoed ? 'AGREED_VETO' : allApproved ? 'AGREED_PASS' : 'NEEDS_REVISION',
+        consensusReached: allApproved,
+        consensusVerdict: allApproved ? 'AGREED_PASS' : 'NEEDS_REVISION',
         finalScore,
-        decisionSummary: vetoed
-          ? 'کانتکست برش مورد تایید پلیس برند نیست.'
-          : allApproved
-            ? `اجماع برش تمیز روی بازه ${durationSec.toFixed(1)} ثانیه‌ای حاصل شد.`
-            : 'توصیه به تنظیم لغزنده شروع/پایان روی بازه ۲۵ تا ۵۸ ثانیه.',
+        decisionSummary: allApproved
+          ? `اجماع برش تمیز روی بازه ${durationSec.toFixed(1)} ثانیه‌ای حاصل شد.`
+          : 'توصیه به تنظیم لغزنده شروع/پایان روی بازه ۲۵ تا ۵۸ ثانیه.',
       };
     }
 
@@ -1379,7 +1295,7 @@ export function evaluateMultiAgentConsensus(params: {
           agentId: 'growth_strategist' as AgentId,
           agentName: AGENT_NAME_MAP.growth_strategist,
           score: growthBase,
-          approved: growthBase >= 74 && brandOk,
+          approved: growthBase >= 74,
           note: params.portfolioSummary
             ? `هم‌راستا با فرمول موفق کانال (${params.portfolioSummary.bestDurationLabel}).`
             : 'پتانسیل عبور از +100K با توزیع الگوریتم شورتس.',
@@ -1388,26 +1304,24 @@ export function evaluateMultiAgentConsensus(params: {
           agentId: 'master_visual_editor' as AgentId,
           agentName: AGENT_NAME_MAP.master_visual_editor,
           score: masterVisualBase,
-          approved: masterVisualBase >= 72 && brandOk,
+          approved: masterVisualBase >= 72,
           note: 'تنوع بصری و تصویرسازی داخل کادر نرخ بازپخش را بالا می‌برد.',
         },
       ];
       const approvedCount = votes.filter((v) => v.approved).length;
       const finalScore = Math.round(votes.reduce((s, v) => s + v.score, 0) / votes.length);
-      const consensusPass = approvedCount >= 3 && brandOk && finalScore >= 72;
+      const consensusPass = approvedCount >= 3 && finalScore >= 72;
       return {
         skillId: def.id,
         skillTitle: def.title,
         participants: def.participants,
         agentVotes: votes,
-        consensusReached: consensusPass || !brandOk,
-        consensusVerdict: !brandOk ? 'AGREED_VETO' : consensusPass ? 'AGREED_PASS' : 'NEEDS_REVISION',
+        consensusReached: consensusPass,
+        consensusVerdict: consensusPass ? 'AGREED_PASS' : 'NEEDS_REVISION',
         finalScore,
-        decisionSummary: !brandOk
-          ? 'اگرچه پتانسیل ویو بالاست، اما به‌خاطر Bad PR در صف انتظار نمی‌رود.'
-          : consensusPass
-            ? `حد نصاب +100K با امتیاز اجماع ${finalScore}/100 تایید شد.`
-            : 'نیاز به تقویت تیتر یا کارت‌های گرافیکی برای رسیدن به سقف +100K.',
+        decisionSummary: consensusPass
+          ? `حد نصاب +100K با امتیاز اجماع ${finalScore}/100 تایید شد.`
+          : 'نیاز به تقویت تیتر یا کارت‌های گرافیکی برای رسیدن به سقف +100K.',
       };
     }
 
@@ -1434,19 +1348,10 @@ export function evaluateMultiAgentConsensus(params: {
             : 'تولید مجدد بسته سئو در مرحله انتشار پیشنهاد می‌شود.',
         },
         {
-          agentId: 'brand_police' as AgentId,
-          agentName: AGENT_NAME_MAP.brand_police,
-          score: brandOk ? 92 : 35,
-          approved: brandOk,
-          note: brandOk
-            ? 'تیتر کاور و کپشن عاری از کلیک‌بیت زرد است.'
-            : 'تیتر نیازمند پاک‌سازی از کلمات حساس است.',
-        },
-        {
           agentId: 'master_visual_editor' as AgentId,
           agentName: AGENT_NAME_MAP.master_visual_editor,
           score: masterVisualBase,
-          approved: hasHeadline && brandOk,
+          approved: hasHeadline,
           note: 'چیدمان بنر، باکس تصویرسازی و زیرنویس کاملاً خارج از مزاحمت دکمه‌های یوتیوب است.',
         },
       ];
@@ -1457,14 +1362,12 @@ export function evaluateMultiAgentConsensus(params: {
         skillTitle: def.title,
         participants: def.participants,
         agentVotes: votes,
-        consensusReached: allApproved || !brandOk,
-        consensusVerdict: !brandOk ? 'AGREED_VETO' : allApproved ? 'AGREED_PASS' : 'NEEDS_REVISION',
+        consensusReached: allApproved,
+        consensusVerdict: allApproved ? 'AGREED_PASS' : 'NEEDS_REVISION',
         finalScore,
-        decisionSummary: !brandOk
-          ? 'تایید کاور و سئو متوقف شد.'
-          : allApproved
-            ? 'هماهنگی کامل بین تیتر بنر، تامنیل و سئوی یوتیوب شورتس.'
-            : 'بخش سئو یا کارت گرافیکی پیش از انتشار تکمیل شود.',
+        decisionSummary: allApproved
+          ? 'هماهنگی کامل بین تیتر بنر، تامنیل و سئوی یوتیوب شورتس.'
+          : 'بخش سئو یا کارت گرافیکی پیش از انتشار تکمیل شود.',
       };
     }
 
@@ -1475,7 +1378,7 @@ export function evaluateMultiAgentConsensus(params: {
           agentId: 'master_visual_editor' as AgentId,
           agentName: AGENT_NAME_MAP.master_visual_editor,
           score: visualCount > 0 ? 94 : 80,
-          approved: brandOk && (visualCount > 0 || candidate.hookHeadline.trim().length > 4),
+          approved: visualCount > 0 || candidate.hookHeadline.trim().length > 4,
           note:
             (candidate.visualCues?.length ?? 0) > 0
               ? `${candidate.visualCues?.length} تصویرسازی مفهومی کادری در سمت مخالف گوینده جانمایی شد.`
@@ -1485,7 +1388,7 @@ export function evaluateMultiAgentConsensus(params: {
           agentId: 'master_audio_meme_editor' as AgentId,
           agentName: AGENT_NAME_MAP.master_audio_meme_editor,
           score: sfxCount > 0 ? 94 : 84,
-          approved: brandOk,
+          approved: true,
           note:
             sfxCount > 0
               ? `${sfxCount} افکت صوتی اختصاصی (Ding/Riser/Boing/Whoosh) سینک شده است.`
@@ -1495,26 +1398,24 @@ export function evaluateMultiAgentConsensus(params: {
           agentId: 'retention_director' as AgentId,
           agentName: AGENT_NAME_MAP.retention_director,
           score: hasTransformativeEdit ? 92 : 78,
-          approved: brandOk && inGoldenWindow,
+          approved: inGoldenWindow,
           note: 'المان‌های ادیت پیشرفته بدون شلوغی و کاملاً در ریتم کلمات قرار گرفتند.',
         },
       ];
       const approvedCount = votes.filter((v) => v.approved).length;
       const finalScore = Math.round(votes.reduce((s, v) => s + v.score, 0) / votes.length);
-      const consensusPass = brandOk && approvedCount >= 2;
+      const consensusPass = approvedCount >= 2;
       return {
         skillId: def.id,
         skillTitle: def.title,
         participants: def.participants,
         agentVotes: votes,
-        consensusReached: consensusPass || !brandOk,
-        consensusVerdict: !brandOk ? 'AGREED_VETO' : consensusPass ? 'AGREED_PASS' : 'NEEDS_REVISION',
+        consensusReached: consensusPass,
+        consensusVerdict: consensusPass ? 'AGREED_PASS' : 'NEEDS_REVISION',
         finalScore,
-        decisionSummary: !brandOk
-          ? 'تایید کارگردانی بصری و صوتی به دلیل ریسک برند متوقف شد.'
-          : consensusPass
-            ? 'توافق دو استاد ادیت و کارگردان تدوین برای ادیت ترنسفورمتیو و بدون تداخل کادر.'
-            : 'در تدوینگر ۹:۱۶ دکمه «کارگردانی ۲ استاد ادیت» را برای تکمیل افکت‌ها بزنید.',
+        decisionSummary: consensusPass
+          ? 'توافق دو استاد ادیت و کارگردان تدوین برای ادیت ترنسفورمتیو و بدون تداخل کادر.'
+          : 'در تدوینگر ۹:۱۶ دکمه «کارگردانی ۲ استاد ادیت» را برای تکمیل افکت‌ها بزنید.',
       };
     }
 
@@ -1522,59 +1423,47 @@ export function evaluateMultiAgentConsensus(params: {
       const hasTrigger = Boolean(candidate.youtubeSeo?.pinnedComment || ctaCount > 0);
       const votes = [
         {
-          agentId: 'brand_police' as AgentId,
-          agentName: AGENT_NAME_MAP.brand_police,
-          score: brandOk ? 95 : 35,
-          approved: brandOk,
-          note: brandOk
-            ? 'ادیت ترنسفورمتیو (زیرنویس + بنر + کادربندی + تصویرسازی) از قوانین Reused Content مانیتایز عبور می‌کند.'
-            : 'به دلیل ریسک خط مشی مانیتایز و Bad PR تایید نشد.',
-        },
-        {
           agentId: 'growth_strategist' as AgentId,
           agentName: AGENT_NAME_MAP.growth_strategist,
           score: seoHasAll && hasTrigger ? 94 : 76,
-          approved: brandOk && hasTrigger,
+          approved: hasTrigger,
           note: 'ساختار عنوان، کامنت پین و CTA در مسیر هدف ۱٬۰۰۰ ساب و ۱۰ میلیون ویو ۹۰ روزه بهینه شد.',
         },
         {
           agentId: 'master_visual_editor' as AgentId,
           agentName: AGENT_NAME_MAP.master_visual_editor,
           score: hookScore >= 72 ? 91 : 74,
-          approved: brandOk && hookScore >= 70,
-          note: 'قلاب بصری ۰–۳ ثانیه نرخ Viewed vs Swiped Away ساعت اول را به بالای ۷۵٪ می‌رساند.',
+          approved: hookScore >= 70,
+          note: 'قلاب بصری ۰–۳ ثانیه نرخ Viewed vs Swiped Away ساعت اول را تقویت می‌کند.',
         },
         {
           agentId: 'master_audio_meme_editor' as AgentId,
           agentName: AGENT_NAME_MAP.master_audio_meme_editor,
           score: masterAudioBase,
-          approved: brandOk,
-          note: 'موسیقی و SFX ۱۰۰٪ سنتز استودیویی (صفر ریسک کپی‌رایت مانیتایز) است.',
+          approved: true,
+          note: 'موسیقی و SFX ۱۰۰٪ سنتز استودیویی (بدون ریسک کپی‌رایت) است.',
         },
       ];
       const approvedCount = votes.filter((v) => v.approved).length;
       const finalScore = Math.round(votes.reduce((s, v) => s + v.score, 0) / votes.length);
-      const consensusPass = brandOk && approvedCount >= 3;
+      const consensusPass = approvedCount >= 2;
       return {
         skillId: def.id,
         skillTitle: def.title,
         participants: def.participants,
         agentVotes: votes,
-        consensusReached: consensusPass || !brandOk,
-        consensusVerdict: !brandOk ? 'AGREED_VETO' : consensusPass ? 'AGREED_PASS' : 'NEEDS_REVISION',
+        consensusReached: consensusPass,
+        consensusVerdict: consensusPass ? 'AGREED_PASS' : 'NEEDS_REVISION',
         finalScore,
-        decisionSummary: !brandOk
-          ? 'وتوی مانیتایز: ایمنی برند یا اصالت محتوا کافی نیست.'
-          : consensusPass
-            ? 'تایید ۴ ایجنت برای سلامت کامل مانیتایز و شتاب‌گیری در ۱ ساعت اول یوتیوب شورتس.'
-            : 'افزودن کامنت پین و استیکر CTA برای یک ساعت اول توصیه می‌شود.',
+        decisionSummary: consensusPass
+          ? 'تایید ۳ ایجنت برای شتاب‌گیری در ۱ ساعت اول یوتیوب شورتس.'
+          : 'افزودن کامنت پین و استیکر CTA برای یک ساعت اول توصیه می‌شود.',
       };
     }
 
-    // shared_anti_duplicate_ab (All 6 agents vote)
+    // shared_anti_duplicate_ab (All 5 agents vote)
     const noDup = !duplicate;
     const hasFlashForward = Boolean(candidate.flashForwardQuote?.trim());
-    const dupScore = noDup ? 96 : 28;
     const votes = [
       {
         agentId: 'hook_hunter' as AgentId,
@@ -1586,20 +1475,13 @@ export function evaluateMultiAgentConsensus(params: {
           : 'جمله Flash-Forward کوتاه نیاز به تعریف دارد.',
       },
       {
-        agentId: 'brand_police' as AgentId,
-        agentName: AGENT_NAME_MAP.brand_police,
-        score: dupScore,
-        approved: noDup && brandOk,
-        note: noDup
-          ? 'هیچ همپوشانی با کلیپ‌های قبلی تاریخچه کانال وجود ندارد.'
-          : `هشدار همپوشانی با «${duplicate?.hookHeadline}».`,
-      },
-      {
         agentId: 'retention_director' as AgentId,
         agentName: AGENT_NAME_MAP.retention_director,
         score: noDup ? 90 : 40,
         approved: noDup,
-        note: 'ساخت هم‌زمان نسخه با Flash-Forward و بدون آن قابل اجراست.',
+        note: noDup
+          ? 'ساخت هم‌زمان نسخه با Flash-Forward و بدون آن قابل اجراست.'
+          : `هشدار همپوشانی با «${duplicate?.hookHeadline}».`,
       },
       {
         agentId: 'growth_strategist' as AgentId,
@@ -1625,25 +1507,22 @@ export function evaluateMultiAgentConsensus(params: {
     ];
     const approvedCount = votes.filter((v) => v.approved).length;
     const finalScore = Math.round(votes.reduce((s, v) => s + v.score, 0) / votes.length);
-    const consensusPass = noDup && brandOk && approvedCount >= 5;
+    const consensusPass = noDup && approvedCount >= 4;
     return {
       skillId: def.id,
       skillTitle: def.title,
       participants: def.participants,
       agentVotes: votes,
-      consensusReached: consensusPass || !noDup || !brandOk,
-      consensusVerdict:
-        !noDup || !brandOk
-          ? 'AGREED_VETO'
-          : consensusPass
-            ? 'AGREED_PASS'
-            : 'NEEDS_REVISION',
+      consensusReached: consensusPass || !noDup,
+      consensusVerdict: !noDup
+        ? 'AGREED_VETO'
+        : consensusPass
+          ? 'AGREED_PASS'
+          : 'NEEDS_REVISION',
       finalScore,
       decisionSummary: !noDup
         ? `وتو به‌دلیل تکراری بودن بازه زمانی با «${duplicate?.hookHeadline}».`
-        : !brandOk
-          ? 'وتو در ممیزی برند.'
-          : 'تایید یکتا بودن و آمادگی تست A/B توسط هر ۶ ایجنت.',
+        : 'تایید یکتا بودن و آمادگی تست A/B توسط هر ۵ ایجنت.',
     };
   });
 
@@ -1651,16 +1530,14 @@ export function evaluateMultiAgentConsensus(params: {
   const anyVeto = sharedSkills.some((s) => s.consensusVerdict === 'AGREED_VETO');
   const consensusRatePct = Math.round((passedSkills / sharedSkills.length) * 100);
 
-  const overallVerdict: AgentDeliberationReport['overallVerdict'] =
-    !brandOk || anyVeto
-      ? 'CONSENSUS_VETO'
-      : passedSkills >= 5
-        ? 'CONSENSUS_PASS'
-        : 'NEEDS_REVISION';
+  const overallVerdict: AgentDeliberationReport['overallVerdict'] = anyVeto
+    ? 'CONSENSUS_VETO'
+    : passedSkills >= 5
+      ? 'CONSENSUS_PASS'
+      : 'NEEDS_REVISION';
 
   const agentScores: Record<AgentId, number> = {
     hook_hunter: hookScore,
-    brand_police: brandScore,
     retention_director: retentionBase,
     growth_strategist: growthBase,
     master_visual_editor: masterVisualBase,
@@ -1669,9 +1546,9 @@ export function evaluateMultiAgentConsensus(params: {
 
   const winningSummary =
     overallVerdict === 'CONSENSUS_PASS'
-      ? `تایید قاطع تیم ۶ ایجنت (${passedSkills} از ${SHARED_CONSENSUS_SKILLS.length} مهارت مشترک به اجماع رسیدند).`
+      ? `تایید قاطع تیم ۵ ایجنت (${passedSkills} از ${SHARED_CONSENSUS_SKILLS.length} مهارت مشترک به اجماع رسیدند).`
       : overallVerdict === 'CONSENSUS_VETO'
-        ? 'وتوی تیمی: این کلیپ به‌دلیل فیلتر امنیت برند یا تکراری بودن بازه، برای کانال اصلی تایید نشد.'
+        ? 'وتوی تیمی: این بازه با یکی از کلیپ‌های قبلی تاریخچه همپوشانی دارد.'
         : `توافق نسبی (${passedSkills} از ${SHARED_CONSENSUS_SKILLS.length} مهارت مشترک)؛ پیش از رندر تنظیمات زمان، ادیت یا سئو را تکمیل کنید.`;
 
   return {
@@ -2087,11 +1964,18 @@ export function buildLearningPromptContextFromPortfolio(
       ? `- میانگین نرخ ماندگاری واقعی: ${summary.avgPercentViewed ?? '-'}% | میانگین Viewed vs Swiped: ${summary.avgViewedVsSwipedPct ?? '-'}%`
       : null;
 
+  const abStats = computeAbVariantStats(entries);
+  const abLine =
+    abStats.winner === 'A_HOOK' || abStats.winner === 'B_ORIGINAL'
+      ? `- نتیجه تست A/B قلاب: ${abStats.summaryFa}`
+      : null;
+
   return [
     `داده‌های واقعی عملکرد کانال از پورتفولیو (${entries.length} کلیپ منتشرشده):`,
     `- موفق‌ترین بازه زمانی: ${summary.bestDurationLabel}`,
     `- موفق‌ترین پلتفرم: ${summary.bestPlatformLabel}`,
     retentionLine,
+    abLine,
     `- برترین موضوع: ${summary.byCategory[0]?.label || 'حکمت و بیزینس'} (میانگین ${summary.byCategory[0]?.avgViews.toLocaleString('en-US') || 0} ویو)`,
     `- برترین کلیپ‌های قبلی: ${topClips}`,
     'لطفاً در شکار لحظات و نگارش تیترها، وزن بیشتری به سبک، طول و نرخ ماندگاری برنده قبلی بده.',
@@ -2130,6 +2014,18 @@ export const BGM_TRACK_CATALOG: Array<{
     mood: 'بیزینس تند و چالش‌های جسورانه',
     bpm: 124,
   },
+  {
+    id: 'lofi_warm',
+    title: 'لوفای گرم و صمیمی (Warm Lo-Fi)',
+    mood: 'داستان‌گویی، تجربه شخصی و خانواده',
+    bpm: 82,
+  },
+  {
+    id: 'synth_focus',
+    title: 'سینت مدرن تمرکز و رشد (Synth Focus)',
+    mood: 'تحلیل اقتصادی، رشد فردی و آموزش سریع',
+    bpm: 108,
+  },
 ];
 
 export function computeFirstHourDiagnostics(params: {
@@ -2160,11 +2056,20 @@ export function computeFirstHourDiagnostics(params: {
   );
   const hasCta = Boolean(settings.showCtaOverlays !== false && (candidate.ctaOverlays?.length ?? 0) > 0);
   const hasCleanLufs = Boolean(settings.normalizeLufs);
+  const hasBilingualSeo = Boolean(
+    candidate.youtubeSeo?.titleEn?.trim() &&
+      candidate.youtubeSeo?.descriptionEn?.trim() &&
+      (candidate.youtubeSeo?.hashtagsEn?.length ?? 0) >= 2
+  );
+  const hasOpeningHookVfx = Boolean(
+    settings.hookVfxPreset && settings.hookVfxPreset !== 'none'
+  );
 
-  let viewedVsSwipedScore = 46;
-  if (hasPunchHeadline) viewedVsSwipedScore += 18;
-  if (hasFlashForward) viewedVsSwipedScore += 18;
+  let viewedVsSwipedScore = 44;
+  if (hasPunchHeadline) viewedVsSwipedScore += 16;
+  if (hasFlashForward) viewedVsSwipedScore += 16;
   if (hasOpeningSfx) viewedVsSwipedScore += 10;
+  if (hasOpeningHookVfx) viewedVsSwipedScore += 6;
   if (candidate.scores.hooksScore >= 80) viewedVsSwipedScore += 8;
   viewedVsSwipedScore = Math.min(100, viewedVsSwipedScore);
 
@@ -2176,10 +2081,11 @@ export function computeFirstHourDiagnostics(params: {
   if (hasCleanLufs) retentionLoopScore += 5;
   retentionLoopScore = Math.min(100, retentionLoopScore);
 
-  let topicalRelevanceScore = 45;
-  if (hasSeoTitleAndShorts) topicalRelevanceScore += 22;
-  if (hasTagsAndComment) topicalRelevanceScore += 20;
-  if (hasCta) topicalRelevanceScore += 13;
+  let topicalRelevanceScore = 40;
+  if (hasSeoTitleAndShorts) topicalRelevanceScore += 20;
+  if (hasTagsAndComment) topicalRelevanceScore += 16;
+  if (hasBilingualSeo) topicalRelevanceScore += 14;
+  if (hasCta) topicalRelevanceScore += 10;
   topicalRelevanceScore = Math.min(100, topicalRelevanceScore);
 
   const overallFirstHourScore = Math.round(
@@ -2189,9 +2095,9 @@ export function computeFirstHourDiagnostics(params: {
   const checks: FirstHourCheckItem[] = [
     {
       id: 'vws_hook',
-      label: 'قلاب ۲.۵ ثانیه اول + تیتر بالای کادر (ضد اسواپ)',
-      passed: hasPunchHeadline && hasFlashForward,
-      hint: 'Flash-Forward را روشن بگذارید و تیتر بالای ویدیو را زیر ۹ کلمه نگه دارید.',
+      label: 'قلاب ۲.۵ ثانیه اول + افکت بصری شروع (ضد اسواپ)',
+      passed: hasPunchHeadline && hasFlashForward && hasOpeningHookVfx,
+      hint: 'دکمه «تقویت هوک ۳ ثانیه اول» را بزنید تا Flash-Forward، افکت بصری و SFX ورود فعال شود.',
     },
     {
       id: 'ret_golden_len',
@@ -2207,9 +2113,9 @@ export function computeFirstHourDiagnostics(params: {
     },
     {
       id: 'topical_seo',
-      label: 'سیگنال موضوعی سئو (#Shorts + تگ‌ها + کامنت پین + CTA)',
-      passed: hasSeoTitleAndShorts && hasTagsAndComment && hasCta,
-      hint: 'در تب انتشار بسته سئو را کامل کنید تا الگوریتم مخاطب دقیق ایران را پیدا کند.',
+      label: 'سئوی دوزبانه فارسی + انگلیسی (#Shorts + تگ‌ها + کامنت پین)',
+      passed: hasSeoTitleAndShorts && hasTagsAndComment && hasBilingualSeo,
+      hint: 'در تب انتشار، بخش عنوان، توضیحات و هشتگ‌های دوزبانه (FA + EN) را کپی یا بازتولید کنید.',
     },
     {
       id: 'audio_lufs',
@@ -2281,4 +2187,648 @@ export function getIranPeakWindowInfo(nowMs = Date.now()): IranPeakWindowInfo {
     nextPeakLabel,
   };
 }
+
+/**
+ * Deterministically upgrades the first 3 seconds of a clip to maximize
+ * Viewed-vs-Swiped rate: punchy opening callout, B-roll visual cue,
+ * topic-matched SFX hit pair, and visual hook preset.
+ */
+export function buildHook3sUpgradePatch(candidate: ClipCandidate): {
+  candidatePatch: Partial<ClipCandidate>;
+  settingsPatch: Partial<EditorSettings>;
+  summaryFa: string;
+} {
+  const dur = Math.max(10, candidate.endSec - candidate.startSec);
+  const text = `${candidate.hookHeadline} ${candidate.transcriptPreview} ${candidate.category}`.toLowerCase();
+
+  let openingSfx: SfxKind = 'boom';
+  let motif: VisualMotif = 'chart_up';
+  let vTitle = 'نکته طلایی اول ویدیو';
+  let hookVfxPreset: HookVfxPreset = 'pulse_flash';
+
+  if (text.includes('پول') || text.includes('دلار') || text.includes('درآمد') || text.includes('بیزینس')) {
+    openingSfx = 'cash';
+    motif = 'money_growth';
+    vTitle = 'فرمول پول‌سازی واقعی';
+    hookVfxPreset = 'zoom_burst';
+  } else if (text.includes('تله') || text.includes('اشتباه') || text.includes('ریسک') || text.includes('تلنگر')) {
+    openingSfx = 'heartbeat';
+    motif = 'warning_trap';
+    vTitle = 'هشدار مهم قبل از تصمیم';
+    hookVfxPreset = 'cinematic_vignette';
+  } else if (text.includes('داستان') || text.includes('شوخی') || text.includes('خاطره')) {
+    openingSfx = 'shutter';
+    motif = 'shock_meme';
+    vTitle = 'لحظه غیرمنتظره';
+    hookVfxPreset = 'pulse_flash';
+  } else if (text.includes('مغز') || text.includes('ذهن') || text.includes('مدرک')) {
+    openingSfx = 'glitch';
+    motif = 'brain_focus';
+    vTitle = 'حقیقت پنهان';
+    hookVfxPreset = 'rgb_glitch';
+  }
+
+  const shortHook = candidate.hookHeadline.trim().split(/\s+/).slice(0, 5).join(' ');
+
+  const nextCallouts: GraphicCallout[] = [
+    {
+      id: `hook-3s-${Date.now().toString(36)}`,
+      text: shortHook || 'این ۳ ثانیه خیلی مهمه',
+      subtext: 'تا آخر ببین · نکته اصلی آخرشه',
+      startSec: 0.1,
+      endSec: Math.min(2.8, dur * 0.25),
+      style: 'accent' as const,
+    },
+    ...candidate.callouts.filter((c) => c.startSec >= 2.2),
+  ].slice(0, 4);
+
+  const nextVisualCues: VisualCue[] = [
+    {
+      id: `vc-hook-3s-${Date.now().toString(36)}`,
+      title: vTitle,
+      subtitle: 'قلاب بصری ۳ ثانیه اول',
+      motif,
+      startSec: 0.35,
+      endSec: Math.min(3.4, dur * 0.3),
+      boxPosition: 'auto' as const,
+    },
+    ...(candidate.visualCues || []).filter((v) => v.startSec >= 3.0),
+  ].slice(0, 5);
+
+  const nextSfxCues: SfxCue[] = [
+    { id: 'sfx-hook-whoosh', timeSec: 0.04, kind: 'whoosh' as const, label: 'ورود سریع قلاب' },
+    { id: 'sfx-hook-impact', timeSec: 0.42, kind: openingSfx, label: 'ضربه صوتی ۳ ثانیه اول' },
+    ...(candidate.sfxCues || []).filter((s) => s.timeSec >= 2.5),
+  ].slice(0, 10);
+
+  return {
+    candidatePatch: {
+      callouts: nextCallouts,
+      visualCues: nextVisualCues,
+      sfxCues: nextSfxCues,
+    },
+    settingsPatch: {
+      flashForwardHook: true,
+      dynamicPunchZoom: true,
+      showCallouts: true,
+      showVisualCues: true,
+      enableSfx: true,
+      hookVfxPreset,
+      hookIntensity: 1.15,
+    },
+    summaryFa: `قلاب ۳ ثانیه اول تقویت شد (افکت ${openingSfx} + تصویر کمکی «${vTitle}» + Flash-Forward فعال).`,
+  };
+}
+
+/**
+ * Guarantees a complete, algorithm-optimized bilingual (Persian + English)
+ * YouTube Shorts SEO pack — even if Gemini omits English fields.
+ */
+export function buildBilingualYouTubeSeo(
+  candidate: ClipCandidate
+): YouTubeSeoPack & {
+  bilingualCombinedTitle: string;
+  bilingualCombinedDescription: string;
+  allHashtags: string[];
+  allTags: string[];
+} {
+  const existing = candidate.youtubeSeo;
+  const faTitleBase = (existing?.title || `${candidate.hookHeadline} | سهیل اقتصادی`).replace(/#Shorts/gi, '').trim();
+  const categoryEnMap: Record<ClipCandidate['category'], { label: string; hook: string; tags: string[] }> = {
+    'حکمت و بیزینس': {
+      label: 'Business & Money Mindset',
+      hook: 'The harsh business truth most people learn too late',
+      tags: ['business mindset', 'money advice', 'entrepreneurship', 'financial wisdom', 'persian podcast'],
+    },
+    'داستان و شوخی': {
+      label: 'Storytime & Real Talk',
+      hook: 'A hilarious real story with an unforgettable lesson',
+      tags: ['storytime', 'funny podcast moment', 'life lessons', 'real talk', 'persian podcast'],
+    },
+    'تلنگر و چالش ذهن': {
+      label: 'Mindset Wake-Up Call',
+      hook: 'This mindset shift changes how you see success',
+      tags: ['mindset shift', 'self improvement', 'psychology facts', 'success habits', 'motivation'],
+    },
+    'خانواده و زندگی': {
+      label: 'Life & Relationships',
+      hook: 'An honest life perspective everyone needs to hear',
+      tags: ['life advice', 'relationships', 'family wisdom', 'personal growth', 'podcast clips'],
+    },
+  };
+
+  const catInfo = categoryEnMap[candidate.category] || categoryEnMap['حکمت و بیزینس'];
+
+  const trimWords = (str: string, maxLen: number): string => {
+    const cleaned = str.trim().replace(/\s+/g, ' ');
+    if (cleaned.length <= maxLen) return cleaned;
+    const sliced = cleaned.slice(0, maxLen);
+    const lastSpace = sliced.lastIndexOf(' ');
+    return (lastSpace > Math.floor(maxLen * 0.45) ? sliced.slice(0, lastSpace) : sliced)
+      .replace(/[\s|،,\-–—]+$/g, '')
+      .trim();
+  };
+
+  const titleFa = `${trimWords(faTitleBase, 88)} #Shorts`;
+  const cleanEnBase = (existing?.titleEn?.trim() || `${catInfo.hook} | Soheil Eghtesadi`)
+    .replace(/#Shorts/gi, '')
+    .trim();
+  const titleEn = `${trimWords(cleanEnBase, 88)} #Shorts`;
+
+  // YouTube max title length is 100 chars; create a compact bilingual version on word boundaries
+  const shortFa = trimWords(faTitleBase, 42);
+  const shortEn = trimWords(
+    cleanEnBase.replace(/\|\s*Soheil Eghtesadi/gi, '').trim(),
+    38
+  );
+  const bilingualCombinedTitle = `${shortFa} | ${shortEn} #Shorts`.slice(0, 100);
+
+  const descriptionFa =
+    existing?.description?.trim() ||
+    `${candidate.hookHeadline}\n${candidate.reasonSummary || 'برشی کوتاه و کاربردی از پادکست سهیل اقتصادی برای تصمیم‌های هوشمندانه‌تر در زندگی و کسب‌وکار.'}`;
+
+  const descriptionEn =
+    existing?.descriptionEn?.trim() ||
+    `${titleEn.replace(/#Shorts/gi, '').trim()}\nA high-impact clip from Soheil Eghtesadi Podcast covering ${catInfo.label.toLowerCase()}. Subscribe for daily Persian & English mindset, money, and life insights!`;
+
+  const hashtagsFa = Array.from(
+    new Set(
+      (existing?.hashtags?.length
+        ? existing.hashtags
+        : ['#سهیل_اقتصادی', '#پادکست_فارسی', '#موفقیت', '#بیزینس', '#شورتس']
+      ).map((h) => (h.startsWith('#') ? h : `#${h}`))
+    )
+  );
+
+  const hashtagsEn = Array.from(
+    new Set(
+      (existing?.hashtagsEn?.length
+        ? existing.hashtagsEn
+        : ['#Shorts', '#YouTubeShorts', '#SoheilEghtesadi', '#Mindset', '#BusinessTips', '#ViralClips']
+      ).map((h) => (h.startsWith('#') ? h : `#${h}`))
+    )
+  );
+
+  const allHashtags = Array.from(new Set([...hashtagsEn.slice(0, 4), ...hashtagsFa.slice(0, 4), '#Shorts']));
+
+  const tagsFa = existing?.tags?.length
+    ? existing.tags
+    : ['سهیل اقتصادی', 'پادکست فارسی', 'رشد فردی', 'بیزینس', 'کلیپ وایرال'];
+  const tagsEn = existing?.tagsEn?.length ? existing.tagsEn : ['Soheil Eghtesadi', ...catInfo.tags];
+  const allTags = Array.from(new Set([...tagsFa, ...tagsEn]));
+
+  const pinnedCommentFa =
+    existing?.pinnedComment?.trim() ||
+    'نظر شما چیه؟ تا حالا چنین تجربه‌ای داشتید؟ پایین بنویسید 👇';
+  const pinnedCommentEn =
+    existing?.pinnedCommentEn?.trim() ||
+    'What do you think? Have you experienced this before? Drop your answer below 👇';
+
+  const algorithmTips =
+    existing?.algorithmTips?.length
+      ? existing.algorithmTips
+      : [
+          'ساعت انتشار پیشنهادی: ۱۳:۱۵ یا ۱۹:۳۰ به وقت تهران (بیشترین شانس تست اولیه در ۱ ساعت اول).',
+          'کامنت پین‌شده دوزبانه را بلافاصله بعد از آپلود ثبت کنید تا نرخ کامنت و ریپلای بالا برود.',
+          'در ۳ ثانیه اول، لوپ پایانی را به جمله اول متصل نگه دارید تا میانگین درصد مشاهده از ۱۰۰٪ رد شود.',
+          'عنوان و توضیحات دوزبانه باعث نمایش ویدیو هم به مخاطبان فارسی‌زبان داخل ایران و هم ایرانیان خارج از کشور در جستجوی انگلیسی می‌شود.',
+        ];
+
+  const bilingualCombinedDescription = [
+    descriptionFa,
+    '',
+    '—',
+    descriptionEn,
+    '',
+    allHashtags.join(' '),
+  ].join('\n');
+
+  return {
+    title: titleFa,
+    titleEn,
+    description: descriptionFa,
+    descriptionEn,
+    pinnedComment: pinnedCommentFa,
+    pinnedCommentEn,
+    tags: tagsFa,
+    tagsEn,
+    hashtags: hashtagsFa,
+    hashtagsEn,
+    targetAudience:
+      existing?.targetAudience ||
+      'جوانان و بزرگسالان فارسی‌زبان داخل و خارج از ایران (۱۸ تا ۴۵ سال) علاقه‌مند به رشد فردی، پول و تصمیم‌گیری هوشمندانه',
+    algorithmTips,
+    madeForKids: false,
+    categoryId: existing?.categoryId || '22',
+    bilingualCombinedTitle,
+    bilingualCombinedDescription,
+    allHashtags,
+    allTags,
+  };
+}
+
+export const EDITOR_PRESETS: EditorPresetConfig[] = [
+  {
+    id: 'fast_news',
+    title: 'سریع و خبری',
+    subtitle: 'کات سریع سکوت، بنر زرد وایرال، B-Roll فعال و قلاب پالس',
+    badge: 'پیشنهادی Shorts',
+    settings: {
+      activePresetId: 'fast_news',
+      reframeMode: 'full_zoom',
+      dynamicPunchZoom: true,
+      jumpCutSilence: true,
+      flashForwardHook: true,
+      audioMode: 'voice_sfx_bgm',
+      bgmTrackId: 'tension_tick',
+      bgmVolumePct: 16,
+      bannerStyle: 'viral_yellow',
+      captionPalette: 'amber_pop',
+      showCallouts: true,
+      showVisualCues: true,
+      showCtaOverlays: true,
+      showProgressBar: true,
+      normalizeLufs: true,
+      enableSfx: true,
+      hookVfxPreset: 'pulse_flash',
+      hookIntensity: 1.2,
+      enableFilmGrain: false,
+    },
+  },
+  {
+    id: 'cinematic_wisdom',
+    title: 'سینمایی و حکمت',
+    subtitle: 'کادر تار پس‌زمینه، بنر تیره لوکس، موزیک پد عمیق و فیلم‌گرین',
+    badge: 'حفظ اعتبار',
+    settings: {
+      activePresetId: 'cinematic_wisdom',
+      reframeMode: 'blur_bg',
+      dynamicPunchZoom: true,
+      jumpCutSilence: true,
+      flashForwardHook: true,
+      audioMode: 'voice_sfx_bgm',
+      bgmTrackId: 'cinematic_rise',
+      bgmVolumePct: 18,
+      bannerStyle: 'cinematic_dark',
+      captionPalette: 'pure_contrast',
+      showCallouts: true,
+      showVisualCues: true,
+      showCtaOverlays: true,
+      showProgressBar: true,
+      normalizeLufs: true,
+      enableSfx: true,
+      hookVfxPreset: 'cinematic_vignette',
+      hookIntensity: 1.0,
+      enableFilmGrain: true,
+    },
+  },
+  {
+    id: 'energetic_comedy',
+    title: 'پرانرژی و شوخی',
+    subtitle: 'زوم پانچ بالا، بنر مدرن شیشه‌ای، بیت Phonk و زیرنویس سیان',
+    badge: 'مخاطب‌محور',
+    settings: {
+      activePresetId: 'energetic_comedy',
+      reframeMode: 'full_zoom',
+      dynamicPunchZoom: true,
+      jumpCutSilence: true,
+      flashForwardHook: true,
+      audioMode: 'voice_sfx_bgm',
+      bgmTrackId: 'phonk_drive',
+      bgmVolumePct: 20,
+      bannerStyle: 'modern_glass',
+      captionPalette: 'cyan_punch',
+      showCallouts: true,
+      showVisualCues: true,
+      showCtaOverlays: true,
+      showProgressBar: true,
+      normalizeLufs: true,
+      enableSfx: true,
+      hookVfxPreset: 'zoom_burst',
+      hookIntensity: 1.35,
+      enableFilmGrain: false,
+    },
+  },
+];
+
+export function getEditorPresetById(id: EditorPresetId): EditorPresetConfig {
+  return EDITOR_PRESETS.find((p) => p.id === id) || EDITOR_PRESETS[0];
+}
+
+export interface KeywordBrollBlueprint {
+  id: string;
+  title: string;
+  subtitle: string;
+  motif: VisualMotif;
+  searchQuery: string;
+  startSec: number;
+  endSec: number;
+  boxPosition: 'auto';
+  matchedKeyword: string;
+}
+
+const KEYWORD_BROLL_RULES: Array<{
+  keywords: string[];
+  motif: VisualMotif;
+  searchQuery: string;
+  title: string;
+  subtitle: string;
+}> = [
+  {
+    keywords: ['پول', 'دلار', 'ثروت', 'درآمد', 'سرمایه', 'تورم', 'بدهی', 'بانک'],
+    motif: 'money_growth',
+    searchQuery: 'money cash dollar wealth',
+    title: 'جریان پول و سرمایه',
+    subtitle: 'تصویر کمکی مرتبط با اقتصاد',
+  },
+  {
+    keywords: ['زمان', 'ساعت', 'ثانیه', 'عمر', 'فرصت', 'دیر', 'زود', 'تایم'],
+    motif: 'clock_pressure',
+    searchQuery: 'clock hourglass time countdown',
+    title: 'ارزش طلایی زمان',
+    subtitle: 'یادآور بصری فشار لحظه',
+  },
+  {
+    keywords: ['مغز', 'ذهن', 'فکر', 'تمرکز', 'تصمیم', 'باور', 'روان', 'هوش'],
+    motif: 'brain_focus',
+    searchQuery: 'brain mindset focus neural',
+    title: 'قدرت ذهن و تمرکز',
+    subtitle: 'تقویت بصری تحلیل ذهنی',
+  },
+  {
+    keywords: ['نمودار', 'رشد', 'فروش', 'بازار', 'سود', 'ترید', 'بورس', 'صعود'],
+    motif: 'chart_up',
+    searchQuery: 'stock chart growth analytics',
+    title: 'نمودار رشد و بازار',
+    subtitle: 'نمایش روند صعودی کسب‌وکار',
+  },
+  {
+    keywords: ['اشتباه', 'خطر', 'تله', 'شکست', 'ریسک', 'ضرر', 'سم'],
+    motif: 'warning_trap',
+    searchQuery: 'warning danger risk alert',
+    title: 'هشدار تله پرهزینه',
+    subtitle: 'نقطه عطف جلوگیری از خطا',
+  },
+  {
+    keywords: ['مدرک', 'دانشگاه', 'مهارت', 'درس', 'کتاب', 'آموزش', 'تخصص'],
+    motif: 'degree_paper',
+    searchQuery: 'graduation study education desk',
+    title: 'مهارت در برابر مدرک',
+    subtitle: 'تصویر کمکی یادگیری واقعی',
+  },
+  {
+    keywords: ['موفقیت', 'پیروزی', 'هدف', 'برنده', 'قهرمان', 'اوج', 'رکورد'],
+    motif: 'trophy_win',
+    searchQuery: 'trophy success winner peak',
+    title: 'دستاورد و پیروزی',
+    subtitle: 'تجسم نتیجه نهایی تلاش',
+  },
+  {
+    keywords: ['خنده', 'شوخی', 'جالب', 'عجیب', 'شوک', 'باورت'],
+    motif: 'shock_meme',
+    searchQuery: 'reaction surprise podcast studio',
+    title: 'لحظه غافلگیرکننده',
+    subtitle: 'افزایش ریتم و توجه بیننده',
+  },
+];
+
+export function extractKeywordBrollCues(params: {
+  transcript: string;
+  hookHeadline: string;
+  durationSec: number;
+  category?: string;
+}): KeywordBrollBlueprint[] {
+  const safeDur = Math.max(12, Number(params.durationSec) || 35);
+  const fullText = `${params.hookHeadline || ''} ${params.transcript || ''}`.trim();
+  const words = fullText.split(/\s+/).filter(Boolean);
+  const totalWords = Math.max(1, words.length);
+
+  const rawHits: Array<{
+    rule: (typeof KEYWORD_BROLL_RULES)[number];
+    matchedKeyword: string;
+    estimatedSec: number;
+  }> = [];
+
+  for (const rule of KEYWORD_BROLL_RULES) {
+    let firstIdx = -1;
+    let matchedKeyword = '';
+    for (let i = 0; i < words.length; i += 1) {
+      const token = words[i].toLowerCase();
+      const kw = rule.keywords.find((k) => token.includes(k));
+      if (kw) {
+        firstIdx = i;
+        matchedKeyword = kw;
+        break;
+      }
+    }
+    if (firstIdx >= 0) {
+      const ratio = totalWords > 1 ? firstIdx / totalWords : 0.25;
+      const estimatedSec = Math.max(
+        1.2,
+        Math.min(safeDur - 4.2, 1.2 + ratio * Math.max(4, safeDur - 5.2))
+      );
+      rawHits.push({ rule, matchedKeyword, estimatedSec });
+    }
+  }
+
+  rawHits.sort((a, b) => a.estimatedSec - b.estimatedSec);
+
+  const chosen: KeywordBrollBlueprint[] = [];
+  for (const hit of rawHits) {
+    if (chosen.length >= 3) break;
+    const prevEnd = chosen.length > 0 ? chosen[chosen.length - 1].endSec + 1.0 : 1.0;
+    const startSec = Number(Math.max(prevEnd, hit.estimatedSec).toFixed(1));
+    if (startSec >= safeDur - 2.6) continue;
+    const endSec = Number(Math.min(safeDur - 1.2, startSec + 3.4).toFixed(1));
+    if (endSec - startSec < 2.0) continue;
+    chosen.push({
+      id: `vc-kw-${chosen.length + 1}`,
+      title: hit.rule.title,
+      subtitle: `${hit.rule.subtitle} (${hit.matchedKeyword})`,
+      motif: hit.rule.motif,
+      searchQuery: hit.rule.searchQuery,
+      startSec,
+      endSec,
+      boxPosition: 'auto',
+      matchedKeyword: hit.matchedKeyword,
+    });
+  }
+
+  if (chosen.length === 0) {
+    const cat = params.category || '';
+    const fallbackRule =
+      cat.includes('شوخی')
+        ? KEYWORD_BROLL_RULES[7]
+        : cat.includes('تلنگر')
+          ? KEYWORD_BROLL_RULES[2]
+          : KEYWORD_BROLL_RULES[0];
+    const s1 = Number(Math.min(Math.max(2.2, safeDur * 0.16), safeDur - 5).toFixed(1));
+    const e1 = Number(Math.min(safeDur - 1.5, s1 + 3.5).toFixed(1));
+    chosen.push({
+      id: 'vc-kw-1',
+      title: fallbackRule.title,
+      subtitle: fallbackRule.subtitle,
+      motif: fallbackRule.motif,
+      searchQuery: fallbackRule.searchQuery,
+      startSec: s1,
+      endSec: e1,
+      boxPosition: 'auto',
+      matchedKeyword: cat || 'موضوع اصلی',
+    });
+  }
+
+  return chosen;
+}
+
+export function computeAbVariantStats(entries: PortfolioEntry[]): AbVariantComparison {
+  const summarizeBucket = (
+    variant: 'A_HOOK' | 'B_ORIGINAL',
+    label: string,
+    list: PortfolioEntry[]
+  ): AbVariantStatsBucket => {
+    const count = list.length;
+    if (count === 0) {
+      return { variant, label, count: 0, avgViews: 0, hits100k: 0 };
+    }
+    const avgViews = Math.round(list.reduce((sum, e) => sum + e.views, 0) / count);
+    const hits100k = list.filter((e) => e.views >= 100000).length;
+    const retList = list.filter((e) => typeof e.avgPercentViewed === 'number');
+    const vwsList = list.filter((e) => typeof e.viewedVsSwipedPct === 'number');
+    return {
+      variant,
+      label,
+      count,
+      avgViews,
+      hits100k,
+      avgRetentionPct:
+        retList.length > 0
+          ? Number(
+              (
+                retList.reduce((s, e) => s + (e.avgPercentViewed || 0), 0) / retList.length
+              ).toFixed(1)
+            )
+          : undefined,
+      avgViewedVsSwipedPct:
+        vwsList.length > 0
+          ? Number(
+              (
+                vwsList.reduce((s, e) => s + (e.viewedVsSwipedPct || 0), 0) / vwsList.length
+              ).toFixed(1)
+            )
+          : undefined,
+    };
+  };
+
+  const aList = entries.filter((e) => e.variantLabel === 'A_HOOK');
+  const bList = entries.filter((e) => e.variantLabel === 'B_ORIGINAL');
+  const variantA = summarizeBucket('A_HOOK', 'نسخه A (قلاب Flash-Forward)', aList);
+  const variantB = summarizeBucket('B_ORIGINAL', 'نسخه B (شروع خطی اصلی)', bList);
+
+  if (variantA.count === 0 || variantB.count === 0) {
+    return {
+      variantA,
+      variantB,
+      winner: 'INSUFFICIENT_DATA',
+      summaryFa:
+        'برای مقایسه دقیق A/B، حداقل یک کلیپ با برچسب نسخه A (قلاب) و یک کلیپ با برچسب نسخه B (اصلی) در پورتفولیو ثبت کنید.',
+    };
+  }
+
+  const scoreA = variantA.avgViews + (variantA.avgRetentionPct || 0) * 500;
+  const scoreB = variantB.avgViews + (variantB.avgRetentionPct || 0) * 500;
+  const diffRatio = Math.abs(scoreA - scoreB) / Math.max(1, Math.max(scoreA, scoreB));
+
+  if (diffRatio < 0.05) {
+    return {
+      variantA,
+      variantB,
+      winner: 'TIE',
+      summaryFa: `عملکرد دو نسخه بسیار نزدیک است (A: ${variantA.avgViews.toLocaleString('fa-IR')} در برابر B: ${variantB.avgViews.toLocaleString('fa-IR')} ویو). تست تیترهای جدید را ادامه دهید.`,
+    };
+  }
+
+  if (scoreA > scoreB) {
+    const liftPct =
+      variantB.avgViews > 0
+        ? Math.round(((variantA.avgViews - variantB.avgViews) / variantB.avgViews) * 100)
+        : 100;
+    return {
+      variantA,
+      variantB,
+      winner: 'A_HOOK',
+      summaryFa: `نسخه A (قلاب Flash-Forward) با میانگین ${variantA.avgViews.toLocaleString('fa-IR')} ویو (${liftPct > 0 ? `+${liftPct}%` : 'برتر'} نسبت به نسخه B) برنده است؛ ایجنت‌ها وزن بیشتری به قلاب ۲.۵ ثانیه‌ای می‌دهند.`,
+    };
+  }
+
+  const liftPct =
+    variantA.avgViews > 0
+      ? Math.round(((variantB.avgViews - variantA.avgViews) / variantA.avgViews) * 100)
+      : 100;
+  return {
+    variantA,
+    variantB,
+    winner: 'B_ORIGINAL',
+    summaryFa: `نسخه B (شروع خطی و طبیعی) با میانگین ${variantB.avgViews.toLocaleString('fa-IR')} ویو (${liftPct > 0 ? `+${liftPct}%` : 'برتر'} نسبت به نسخه A) عملکرد بهتری داشته است.`,
+  };
+}
+
+export function computeNextTopicRecommendations(
+  entries: PortfolioEntry[],
+  summary: PortfolioAnalyticsSummary
+): NextTopicRecommendation[] {
+  const bestDurationMatch = (summary.bestDurationLabel || '').match(/\d+/);
+  const targetDur = bestDurationMatch ? Math.min(55, Math.max(28, Number(bestDurationMatch[0]) + 4)) : 38;
+  const ab = computeAbVariantStats(entries);
+  const winningHookFormula =
+    ab.winner === 'B_ORIGINAL'
+      ? 'شروع مستقیم و خطی با سوال درگیرکننده (بدون پرش ابتدا)'
+      : 'قلاب ۲.۵ ثانیه‌ای Flash-Forward + فکت یا عدد شوکه‌کننده';
+
+  const topCategories =
+    summary.byCategory.length > 0
+      ? summary.byCategory.slice(0, 3)
+      : [
+          { label: 'حکمت و بیزینس', count: 1, avgViews: 50000, hits100k: 0, maxViews: 50000 },
+          { label: 'تلنگر و چالش ذهن', count: 1, avgViews: 40000, hits100k: 0, maxViews: 40000 },
+          { label: 'داستان و شوخی', count: 1, avgViews: 30000, hits100k: 0, maxViews: 30000 },
+        ];
+
+  const topicBlueprints: Record<string, { topic: string; reason: string }> = {
+    'حکمت و بیزینس': {
+      topic: 'اشتباهات پنهان مالی و تصمیم‌هایی که ۵ سال آدم را عقب می‌اندازد',
+      reason: 'نرخ اشتراک‌گذاری و ذخیره بالا در مخاطبان بیزینسی و رشد فردی',
+    },
+    'تلنگر و چالش ذهن': {
+      topic: 'تفاوت طرز فکر آدم‌های نتیجه‌گرا با کسانی که فقط منتظر شرایط کامل هستند',
+      reason: 'تولید بحث و کامنت بالا در ۱ ساعت اول انتشار (تقویت سیگنال الگوریتم)',
+    },
+    'داستان و شوخی': {
+      topic: 'یک خاطره واقعی و طنز از پشت‌صحنه تصمیم‌های پرریسک کارآفرینی',
+      reason: 'کاهش نرخ اسواپ (Swiped Away) به‌دلیل ریتم صمیمی و غیرمنتظره',
+    },
+    'خانواده و زندگی': {
+      topic: 'مرزهای سالم مالی و فکری در روابط نزدیک و خانواده',
+      reason: 'جذب بالای کامنت و ارسال برای دوستان و اعضای خانواده',
+    },
+  };
+
+  return topCategories.map((cat, idx) => {
+    const bp = topicBlueprints[cat.label] || {
+      topic: `برش کلیدی از موضوع ${cat.label} با آمار و مثال واقعی`,
+      reason: `عملکرد قوی در پورتفولیو با میانگین ${cat.avgViews.toLocaleString('fa-IR')} ویو`,
+    };
+    return {
+      topic: bp.topic,
+      category: cat.label,
+      recommendedDurationSec: targetDur,
+      hookFormula: winningHookFormula,
+      reason:
+        entries.length > 0
+          ? `${bp.reason} (میانگین ${cat.avgViews.toLocaleString('fa-IR')} ویو در دسته ${cat.label})`
+          : bp.reason,
+      confidenceScore: Math.max(72, 94 - idx * 7),
+    };
+  });
+}
+
 

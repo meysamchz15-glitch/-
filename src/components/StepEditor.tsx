@@ -5,7 +5,10 @@ import {
   Bell,
   Captions,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Focus,
+  Film,
   Image as ImageIcon,
   Layers,
   MonitorPlay,
@@ -19,12 +22,12 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
-  Volume2,
   Wand2,
   Zap,
 } from 'lucide-react';
 import type {
   BannerStyle,
+  CaptionMotionStyle,
   CaptionPalette,
   ClipCandidate,
   CtaKind,
@@ -34,21 +37,25 @@ import type {
   LibraryMediaCategory,
   MediaSourceInfo,
   SfxCue,
-  SfxKind,
   StockLibraryItem,
   SubtitleSegment,
   VisualCue,
   VisualMotif,
 } from '../shared/types';
 import {
-  BGM_TRACK_CATALOG,
   buildTimelineSegments,
   computeFirstHourDiagnostics,
   deriveDefaultEditorCues,
+  EDITOR_PRESETS,
   formatTimecode,
 } from '../utils/clipMath';
-import { playPreviewSfx } from '../utils/sfxPreview';
 import { VerticalPreviewCanvas } from './VerticalPreviewCanvas';
+import { HookAndAudioLab } from './HookAndAudioLab';
+import {
+  DEFAULT_TRANSFORMATIVE_CONFIG,
+  applyTransformativeConfigToSettings,
+  evaluateTransformativeReadiness,
+} from '../utils/transformativeShield';
 
 interface StepEditorProps {
   candidate: ClipCandidate | null;
@@ -72,6 +79,8 @@ interface StepEditorProps {
   aiEnhancing?: boolean;
   aiEnhanceNote?: string | null;
   aiEnhanceError?: string | null;
+  onAutoKeywordBroll?: () => Promise<void>;
+  autoBrollLoading?: boolean;
   pausePreviewForHeavyWork?: boolean;
   onOpenRecorder?: () => void;
   onProceedToExport: () => void;
@@ -96,6 +105,8 @@ export const StepEditor: React.FC<StepEditorProps> = ({
   aiEnhancing = false,
   aiEnhanceNote = null,
   aiEnhanceError = null,
+  onAutoKeywordBroll,
+  autoBrollLoading = false,
   pausePreviewForHeavyWork = false,
   onOpenRecorder,
   onProceedToExport,
@@ -123,6 +134,25 @@ export const StepEditor: React.FC<StepEditorProps> = ({
   const [libNotice, setLibNotice] = useState<string | null>(null);
   const [cachingItemId, setCachingItemId] = useState<string | null>(null);
   const [firstHourOptimizedMsg, setFirstHourOptimizedMsg] = useState<string | null>(null);
+  const [showShieldPro, setShowShieldPro] = useState(false);
+
+  const shieldConfig = settings.transformativeEdit ?? DEFAULT_TRANSFORMATIVE_CONFIG;
+  const shieldReadiness = useMemo(
+    () =>
+      evaluateTransformativeReadiness({
+        config: shieldConfig,
+        hasSubtitles: subtitles.length > 0,
+        hasBroll: Boolean(candidate?.visualCues?.some((v) => Boolean(v.mediaUrl))),
+        sourceChannelLabel: settings.watermarkHandle,
+      }),
+    [shieldConfig, subtitles.length, candidate?.visualCues, settings.watermarkHandle]
+  );
+
+  const updateShieldConfig = (patch: Partial<typeof shieldConfig>) => {
+    const nextCfg = { ...shieldConfig, ...patch };
+    const nextSettings = applyTransformativeConfigToSettings(settings, nextCfg);
+    onChangeSettings(nextSettings);
+  };
 
   useEffect(() => {
     return () => {
@@ -306,17 +336,6 @@ export const StepEditor: React.FC<StepEditorProps> = ({
     });
   };
 
-  const auditionAndAddSfx = (kind: SfxKind, label: string) => {
-    playPreviewSfx(kind);
-    const cue: SfxCue = {
-      id: `sfx-${Date.now()}`,
-      timeSec: 5.0,
-      kind,
-      label,
-    };
-    onUpdateCandidate({ sfxCues: [...(candidate.sfxCues || []), cue] });
-  };
-
   const handleOptimizeFirstHour = () => {
     onChangeSettings({
       flashForwardHook: true,
@@ -328,6 +347,10 @@ export const StepEditor: React.FC<StepEditorProps> = ({
       showProgressBar: true,
       showVisualCues: true,
       showCtaOverlays: true,
+      hookVfxPreset:
+        settings.hookVfxPreset && settings.hookVfxPreset !== 'none'
+          ? settings.hookVfxPreset
+          : 'pulse_flash',
     });
     const derived = deriveDefaultEditorCues({
       transcript: candidate.transcriptPreview,
@@ -492,6 +515,16 @@ export const StepEditor: React.FC<StepEditorProps> = ({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 items-start">
         {/* Controls & Timeline Column */}
         <div className="lg:col-span-7 space-y-6">
+          <HookAndAudioLab
+            candidate={candidate}
+            settings={settings}
+            onChangeSettings={onChangeSettings}
+            onUpdateCandidate={onUpdateCandidate}
+            onNotice={(msg) => setFirstHourOptimizedMsg(msg)}
+            playingBgmId={playingAudioId}
+            onPreviewBgm={toggleAudioPreview}
+          />
+
           {/* Golden First-Hour & Retention Pre-Flight Diagnostics */}
           {firstHourDiag && (
             <section
@@ -592,6 +625,174 @@ export const StepEditor: React.FC<StepEditorProps> = ({
               </div>
             </section>
           )}
+
+          {/* Collapsible Copyright & Reused-Content Shield Pro Accordion */}
+          <section className="studio-card-3d p-4 sm:p-5 space-y-3">
+            <button
+              type="button"
+              data-testid="toggle-shield-pro-btn"
+              onClick={() => setShowShieldPro((v) => !v)}
+              className="flex w-full min-h-[44px] items-center justify-between gap-2 text-right"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ShieldCheck
+                  className={`h-5 w-5 shrink-0 ${
+                    shieldConfig.enabled ? 'text-emerald-400' : 'text-amber-400'
+                  }`}
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-slate-100 truncate">
+                    سپر ضدکپی‌رایت و محتوای تکراری (Shield Pro)
+                  </div>
+                  <div className="text-[11px] text-slate-400 truncate">
+                    {shieldConfig.enabled
+                      ? `فعال · ${shieldReadiness.levelLabelFa}`
+                      : 'خاموش — برای تدوین اصیل و کاهش ریسک باز کنید'}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span
+                  className={`rounded-md px-2 py-0.5 text-xs font-mono-num font-black ${
+                    shieldReadiness.level === 'strong'
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                      : 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                  }`}
+                >
+                  {shieldReadiness.scorePct}%
+                </span>
+                {showShieldPro ? (
+                  <ChevronUp className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                )}
+              </div>
+            </button>
+
+            {showShieldPro && (
+              <div className="space-y-3 border-t border-white/[0.08] pt-3">
+                <label className="flex items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-500/10 px-3.5 py-2.5 cursor-pointer">
+                  <span className="text-xs font-bold text-amber-200">
+                    فعال‌سازی تدوین تحول‌آفرین FFmpeg روی خروجی
+                  </span>
+                  <input
+                    type="checkbox"
+                    data-testid="editor-shield-enable-checkbox"
+                    checked={shieldConfig.enabled}
+                    onChange={(e) =>
+                      updateShieldConfig({
+                        enabled: e.target.checked,
+                        sourceAttributionLabel:
+                          shieldConfig.sourceAttributionLabel || settings.watermarkHandle || '',
+                      })
+                    }
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {[
+                    {
+                      key: 'antiRepeatMotion' as const,
+                      label: 'حرکت پیوسته نامحسوس کادر (ضدفریم تکراری)',
+                      checked: shieldConfig.antiRepeatMotion !== false,
+                    },
+                    {
+                      key: 'audioMicroShift' as const,
+                      label: 'میکرو-شیفت فرکانس صدا (-14 LUFS)',
+                      checked: shieldConfig.audioMicroShift !== false,
+                    },
+                    {
+                      key: 'autoColorGrade' as const,
+                      label: 'گرید رنگ سینمایی متمایز',
+                      checked: shieldConfig.autoColorGrade,
+                    },
+                    {
+                      key: 'subtleFilmTexture' as const,
+                      label: 'وینیت و تکسچر ظریف فیلم',
+                      checked: shieldConfig.subtleFilmTexture,
+                    },
+                  ].map((item) => (
+                    <label
+                      key={item.key}
+                      className="flex items-center gap-2 rounded-lg border border-white/[0.07] bg-[#0B0D12] px-3 py-2 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={item.checked}
+                        disabled={!shieldConfig.enabled}
+                        onChange={(e) => updateShieldConfig({ [item.key]: e.target.checked })}
+                        className="h-3.5 w-3.5 accent-emerald-400 shrink-0"
+                      />
+                      <span>{item.label}</span>
+                    </label>
+                  ))}
+                </div>
+
+                <p className="text-[10px] text-slate-400 leading-relaxed">
+                  {shieldReadiness.policyDisclaimerFa}
+                </p>
+              </div>
+            )}
+          </section>
+
+          {/* 3 One-Tap Editorial Presets */}
+          <section
+            data-testid="editorial-presets-section"
+            className="studio-card p-4 sm:p-5 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Zap className="h-4 w-4 text-amber-400" aria-hidden="true" />
+                <h2 className="text-sm sm:text-base font-bold text-slate-100">
+                  پروفایل‌های آماده تدوین یک‌ضرب (مخصوص سرعت موبایل)
+                </h2>
+              </div>
+              {settings.activePresetId && (
+                <span className="rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+                  پروفایل فعال
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {EDITOR_PRESETS.map((preset) => {
+                const active = settings.activePresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    data-testid={`editorial-preset-${preset.id}`}
+                    onClick={() => onChangeSettings(preset.settings)}
+                    className={`text-right rounded-xl border p-3.5 transition-all ${
+                      active
+                        ? 'border-amber-400 bg-amber-500/15 shadow-lg shadow-amber-500/10'
+                        : 'border-white/[0.08] bg-[#0B0D12] hover:border-amber-400/40'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-black text-slate-100">
+                        {preset.title}
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                          active
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-slate-800 text-slate-300'
+                        }`}
+                      >
+                        {preset.badge}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
+                      {preset.subtitle}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
 
           {/* Smart Reframe, Jump-Cuts & Hook Banner Controls */}
           <section className="studio-card p-5 space-y-5">
@@ -697,11 +898,13 @@ export const StepEditor: React.FC<StepEditorProps> = ({
                   <button
                     type="button"
                     data-testid="auto-frame-btn"
-                    disabled={autoFraming || !mediaSource}
+                    disabled={autoFraming || !mediaSource || Boolean(mediaSource.isTermuxRemote)}
                     title={
-                      mediaSource
-                        ? 'تشخیص خودکار جایگاه گوینده با Gemini Vision'
-                        : 'ابتدا فایل MP4 یا نمونه استودیو را بارگذاری کنید'
+                      !mediaSource
+                        ? 'ابتدا فایل MP4 یا نمونه استودیو را بارگذاری کنید'
+                        : mediaSource.isTermuxRemote
+                          ? 'ابتدا برش این کلیپ را از Termux دریافت کنید تا روی سرور قابل تحلیل باشد'
+                          : 'تشخیص خودکار جایگاه گوینده با Gemini Vision'
                     }
                     onClick={async () => {
                       const res = await onAutoFrameSubject();
@@ -825,7 +1028,7 @@ export const StepEditor: React.FC<StepEditorProps> = ({
             <div className="flex items-center gap-2">
               <Music className="h-4 w-4 text-amber-400" aria-hidden="true" />
               <h2 className="text-base font-bold text-slate-100">
-                ساند دیزاین دومود، ۴ بیت بدون کپی‌رایت و تراز صدا (-14 LUFS)
+                ساند دیزاین دومود، ۶ بیت بدون کپی‌رایت و تراز صدا (-14 LUFS)
               </h2>
             </div>
 
@@ -864,88 +1067,6 @@ export const StepEditor: React.FC<StepEditorProps> = ({
                 </p>
               </button>
             </div>
-
-            {settings.audioMode === 'voice_sfx_bgm' && (
-              <div
-                data-testid="bgm-stem-selector"
-                className="studio-inset p-3.5 space-y-2.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <span className="font-bold text-amber-300">
-                    انتخاب بیت بدون کپی‌رایت (پیشنهاد استودیو):
-                  </span>
-                  {settings.customBgmAssetId && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onChangeSettings({
-                          customBgmAssetId: undefined,
-                          customBgmTitle: undefined,
-                        })
-                      }
-                      className="text-[11px] text-emerald-300 hover:text-rose-300 underline underline-offset-4"
-                    >
-                      بیت انتخابی کتابخانه: {settings.customBgmTitle || 'فایل کتابخانه'} (بازگشت به پیش‌فرض)
-                    </button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {BGM_TRACK_CATALOG.map((track) => {
-                    const selected =
-                      !settings.customBgmAssetId &&
-                      (settings.bgmTrackId || 'doc_pulse') === track.id;
-                    const isPlaying = playingAudioId === `bgm-${track.id}`;
-                    return (
-                      <div
-                        key={track.id}
-                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 transition-colors ${
-                          selected
-                            ? 'border-amber-400/70 bg-amber-500/12'
-                            : 'border-white/[0.07] bg-[#0E131D]'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onChangeSettings({
-                              bgmTrackId: track.id,
-                              customBgmAssetId: undefined,
-                              customBgmTitle: undefined,
-                            })
-                          }
-                          className="min-w-0 flex-1 text-right"
-                        >
-                          <div className="text-xs font-bold text-slate-100 truncate">
-                            {track.title}
-                          </div>
-                          <div className="text-[10px] text-slate-400 font-mono-num">
-                            {track.mood} · {track.bpm} BPM
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            toggleAudioPreview(
-                              `bgm-${track.id}`,
-                              `/api/library/bgm-preview/${track.id}`
-                            )
-                          }
-                          aria-label={`پخش نمونه ${track.title}`}
-                          className="h-8 w-8 shrink-0 flex items-center justify-center rounded-md border border-white/[0.1] bg-[#090C12] text-amber-300 hover:bg-amber-500/15"
-                        >
-                          {isPlaying ? (
-                            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                          ) : (
-                            <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 pt-1">
               <div className="space-y-1.5">
@@ -993,6 +1114,38 @@ export const StepEditor: React.FC<StepEditorProps> = ({
                       {p.label}
                     </button>
                   ))}
+                </div>
+              </div>
+              <div className="space-y-1.5 sm:col-span-2">
+                <span className="block text-xs font-medium text-slate-300">
+                  استایل حرکت زیرنویس کینتیک (پیش‌نمایش زنده + رندر FFmpeg)
+                </span>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-lg border border-slate-800 bg-[#0B0D12] p-1">
+                  {(
+                    [
+                      { id: 'word_pop', label: 'پاپ کلمه‌ای' },
+                      { id: 'gold_box', label: 'باکس طلایی' },
+                      { id: 'kinetic_bold', label: 'کینتیک درشت' },
+                      { id: 'classic', label: 'کلاسیک ساده' },
+                    ] as Array<{ id: CaptionMotionStyle; label: string }>
+                  ).map((st) => {
+                    const active = (settings.captionMotionStyle || 'word_pop') === st.id;
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        data-testid={`caption-motion-${st.id}`}
+                        onClick={() => onChangeSettings({ captionMotionStyle: st.id })}
+                        className={`min-h-[38px] rounded text-xs font-bold transition-colors ${
+                          active
+                            ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1088,18 +1241,37 @@ export const StepEditor: React.FC<StepEditorProps> = ({
                 </div>
               </div>
 
-              {onAiEnhanceEdit && (
-                <button
-                  type="button"
-                  data-testid="ai-enhance-edit-btn"
-                  disabled={aiEnhancing}
-                  onClick={() => void onAiEnhanceEdit()}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-extrabold text-slate-950 hover:bg-amber-400 disabled:opacity-50 transition-colors"
-                >
-                  <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{aiEnhancing ? 'در حال کارگردانی...' : 'چیدمان خودکار ۲ استاد ادیت'}</span>
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {onAutoKeywordBroll && (
+                  <button
+                    type="button"
+                    data-testid="auto-keyword-broll-btn"
+                    disabled={autoBrollLoading || aiEnhancing}
+                    onClick={() => void onAutoKeywordBroll()}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-sky-400/50 bg-sky-500/15 px-3 py-1.5 text-xs font-extrabold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 transition-colors"
+                  >
+                    <Film className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {autoBrollLoading
+                        ? 'در حال تطبیق B-Roll با متن...'
+                        : 'تولید خودکار B-Roll روی کلمات کلیدی'}
+                    </span>
+                  </button>
+                )}
+
+                {onAiEnhanceEdit && (
+                  <button
+                    type="button"
+                    data-testid="ai-enhance-edit-btn"
+                    disabled={aiEnhancing || autoBrollLoading}
+                    onClick={() => void onAiEnhanceEdit()}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-extrabold text-slate-950 hover:bg-amber-400 disabled:opacity-50 transition-colors"
+                  >
+                    <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{aiEnhancing ? 'در حال کارگردانی...' : 'چیدمان خودکار ۲ استاد ادیت'}</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {aiEnhanceNote && (
@@ -1142,7 +1314,7 @@ export const StepEditor: React.FC<StepEditorProps> = ({
             {/* Visual Cues Manager */}
             <div className="space-y-2 border-t border-slate-800/70 pt-3">
               <div className="text-xs font-bold text-slate-200">
-                تصویرسازی‌های مفهومی داخل کادر ({(candidate.visualCues || []).length})
+                تصویرسازی‌ها و ویدیوهای کمکی B-Roll داخل کادر ({(candidate.visualCues || []).length})
               </div>
               <div className="space-y-1.5">
                 {(candidate.visualCues || []).map((vc) => (
@@ -1150,18 +1322,40 @@ export const StepEditor: React.FC<StepEditorProps> = ({
                     key={vc.id}
                     className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0B0D12] px-3 py-2 text-xs"
                   >
-                    <div className="min-w-0">
-                      <span className="font-bold text-amber-300">{vc.title}</span>
-                      <span className="mx-1.5 text-slate-500">·</span>
-                      <span className="font-mono-num text-[11px] text-slate-400">
-                        {vc.startSec.toFixed(1)}s تا {vc.endSec.toFixed(1)}s
-                      </span>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {vc.mediaUrl && vc.mediaType !== 'video' && (
+                        <img
+                          src={vc.mediaUrl}
+                          alt={vc.title}
+                          referrerPolicy="no-referrer"
+                          className="h-8 w-8 rounded object-cover border border-slate-700 shrink-0"
+                        />
+                      )}
+                      {vc.mediaUrl && vc.mediaType === 'video' && (
+                        <div className="h-8 w-8 rounded border border-sky-500/40 bg-sky-500/15 flex items-center justify-center shrink-0">
+                          <Film className="h-4 w-4 text-sky-300" aria-hidden="true" />
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-bold text-amber-300">{vc.title}</span>
+                          {vc.mediaUrl && (
+                            <span className="rounded bg-emerald-500/15 border border-emerald-500/35 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                              {vc.mediaType === 'video' ? 'ویدیوی کمکی متصل' : 'تصویر کمکی متصل'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono-num text-[11px] text-slate-400">
+                          {vc.startSec.toFixed(1)}s تا {vc.endSec.toFixed(1)}s
+                          {vc.subtitle ? ` · ${vc.subtitle}` : ''}
+                        </div>
+                      </div>
                     </div>
                     <button
                       type="button"
                       onClick={() => removeVisualCue(vc.id)}
                       aria-label={`حذف تصویرسازی ${vc.title}`}
-                      className="text-slate-400 hover:text-rose-400 p-1"
+                      className="text-slate-400 hover:text-rose-400 p-1 shrink-0"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
@@ -1248,36 +1442,6 @@ export const StepEditor: React.FC<StepEditorProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-2">
-                <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                  <Volume2 className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                  <span>تست و افزودن افکت صوتی (بدون کپی‌رایت)</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {(
-                    [
-                      { kind: 'ding', label: 'Ding زنگ' },
-                      { kind: 'riser', label: 'Riser تنش' },
-                      { kind: 'boing', label: 'Boing میم' },
-                      { kind: 'whoosh', label: 'Whoosh' },
-                      { kind: 'pop', label: 'Pop' },
-                      { kind: 'boom', label: 'Boom' },
-                    ] as Array<{ kind: SfxKind; label: string }>
-                  ).map((s) => (
-                    <button
-                      key={s.kind}
-                      type="button"
-                      onClick={() => auditionAndAddSfx(s.kind, s.label)}
-                      className="min-h-[34px] rounded-lg border border-slate-700 bg-[#0B0D12] px-2.5 text-[11px] font-semibold text-slate-200 hover:border-amber-400 hover:text-amber-300 transition-colors"
-                    >
-                      {s.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="text-[11px] text-slate-400 font-mono-num">
-                  {(candidate.sfxCues || []).length} افکت در رندر نهایی میکس می‌شود
-                </div>
-              </div>
             </div>
           </section>
 
@@ -1460,7 +1624,12 @@ export const StepEditor: React.FC<StepEditorProps> = ({
               <button
                 type="button"
                 onClick={onExtractSubtitlesWithGemini}
-                disabled={extractingSubs || !mediaSource}
+                disabled={extractingSubs || !mediaSource || Boolean(mediaSource.isTermuxRemote)}
+                title={
+                  mediaSource?.isTermuxRemote
+                    ? 'ابتدا برش این کلیپ را از Termux دریافت کنید تا استخراج زیرنویس دقیق فعال شود'
+                    : undefined
+                }
                 className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/10 px-3.5 py-1.5 text-xs font-bold text-amber-300 hover:bg-amber-500/20 disabled:opacity-45 transition-colors"
               >
                 <Wand2 className="h-3.5 w-3.5" aria-hidden="true" />

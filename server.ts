@@ -32,8 +32,16 @@ import type {
   SystemDiagnosticCheck,
   SystemDiagnosticReport,
   VisualCue,
+  ClientPitchAudience,
+  CrmCurrency,
+  CrmLead,
+  CrmLeadStage,
+  SavedChannel,
+  SavedVideo,
+  SmartKeyframeItem,
 } from './src/shared/types';
 import {
+  buildBilingualYouTubeSeo,
   buildSubtitlesFromTranscript,
   buildTimelineSegments,
   computeMobileQueueSliceWindows,
@@ -41,6 +49,7 @@ import {
   deriveDefaultEditorCues,
   evaluateMultiAgentConsensus,
   extractClientYouTubeId,
+  extractKeywordBrollCues,
   generatePairingCode,
   isDisallowedIpAddress,
   isValidCloudflareTunnelHostname,
@@ -49,11 +58,14 @@ import {
   validateBridgeTunnelUrl,
   type MobileQueueCue,
 } from './src/utils/clipMath';
+import { buildSampleAuditPack } from './src/utils/revenueCrm';
+import { formatGeminiErrorFa } from './src/utils/diagnostics';
 import {
   extractFetchErrorDetails,
   formatBridgeFetchErrorFa,
 } from './src/utils/termuxBridge';
 import {
+  buildCompactAnalysisVideo,
   detectMobilePlayerCrop,
   detectSilences,
   detectSyncSlateEndSec,
@@ -64,6 +76,7 @@ import {
   extractTimelineAudio,
   generateSamplePodcastVideo,
   normalizeUploadedMediaToMp4,
+  probeAudioOnly,
   probeMedia,
   renderReelsCoverPng,
   renderVerticalShort,
@@ -72,11 +85,16 @@ import {
   fetchConnectedYouTubeChannel,
   fetchYouTubeVideoStats,
   parseBearerToken,
+  postFirstYouTubeComment,
   updateYouTubeVideoPrivacy,
   uploadShortToYouTube,
 } from './server/youtubeUploadService';
+import { buildStoredZipBuffer } from './server/zipBuilder';
 import {
+  analyzeAudioAndKeyframesWithGemini,
   analyzeAudioFileWithGemini,
+  analyzeChannelRevenueWithGemini,
+  analyzeVideoFileWithGemini,
   analyzeYouTubeEpisodeWithGemini,
   canonicalizeYouTubeWatchUrl,
   chatWithClipperAssistant,
@@ -84,6 +102,7 @@ import {
   extractTimedSubtitlesWithGemini,
   generateAiEditDirectorPlanWithGemini,
   generateAnalyticsInsightsWithGemini,
+  generateClientPitchWithGemini,
   generateCoverDesignWithGemini,
   generateSocialPackWithGemini,
   pingGeminiHealth,
@@ -109,6 +128,7 @@ import {
   attemptYtDlpDownload,
   extractYouTubeVideoId,
   fetchSoheilChannelEpisodes,
+  resolveAndFetchYouTubeChannelOrVideo,
   validateYouTubeUrl,
 } from './server/youtubeIngest';
 import {
@@ -117,6 +137,7 @@ import {
   getServerLogs,
   logStudioEvent,
 } from './server/logger';
+import { probeServerMediaTools } from './server/mediaTools';
 
 const execFileAsync = promisify(execFile);
 ensureStudioDirs();
@@ -143,6 +164,22 @@ const upload = multer({
   },
 });
 
+const uploadAudio = multer({
+  dest: WORK_DIR,
+  limits: {
+    fileSize: 80 * 1024 * 1024, // 80 MB max
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const allowed = ['.mp3', '.m4a', '.wav', '.ogg', '.webm', '.aac'];
+    if (!allowed.includes(ext)) {
+      cb(new Error('فرمت فایل صوتی مجاز نیست. لطفاً MP3 یا M4A ارسال کنید.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
 function serveRangeFile(req: Request, res: Response, filePath: string, contentType: string): void {
   if (!fs.existsSync(filePath)) {
     res.status(404).json({ error: 'فایل موردنظر یافت نشد.' });
@@ -157,9 +194,23 @@ function serveRangeFile(req: Request, res: Response, filePath: string, contentTy
 
   if (range) {
     const parts = range.replace(/bytes=/, '').split('-');
-    const start = Number.parseInt(parts[0], 10);
-    const end = parts[1] ? Number.parseInt(parts[1], 10) : fileSize - 1;
-    if (Number.isNaN(start) || Number.isNaN(end) || start >= fileSize || end >= fileSize) {
+    let start: number;
+    let end: number;
+    if (!parts[0] && parts[1]) {
+      // Suffix byte range: bytes=-N
+      const suffix = Number.parseInt(parts[1], 10);
+      if (Number.isNaN(suffix) || suffix <= 0) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+      start = Math.max(0, fileSize - suffix);
+      end = fileSize - 1;
+    } else {
+      start = Number.parseInt(parts[0], 10);
+      const rawEnd = parts[1] ? Number.parseInt(parts[1], 10) : fileSize - 1;
+      end = Number.isNaN(rawEnd) ? fileSize - 1 : Math.min(rawEnd, fileSize - 1);
+    }
+    if (Number.isNaN(start) || start < 0 || start >= fileSize || end < start) {
       res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
       return;
     }
@@ -169,44 +220,45 @@ function serveRangeFile(req: Request, res: Response, filePath: string, contentTy
       'Content-Length': chunkSize,
       'Content-Type': contentType,
     });
-    fs.createReadStream(filePath, { start, end }).pipe(res);
+    const stream = fs.createReadStream(filePath, { start, end });
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
   } else {
     res.writeHead(200, {
       'Content-Length': fileSize,
       'Content-Type': contentType,
     });
-    fs.createReadStream(filePath).pipe(res);
+    const stream = fs.createReadStream(filePath);
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
   }
 }
 
-let cachedYtDlpAvailable: boolean | null = null;
-async function checkYtDlpAvailable(): Promise<boolean> {
-  if (cachedYtDlpAvailable !== null) return cachedYtDlpAvailable;
-  try {
-    await execFileAsync('which', ['yt-dlp'], { timeout: 2500 });
-    cachedYtDlpAvailable = true;
-  } catch {
-    cachedYtDlpAvailable = false;
-  }
-  return cachedYtDlpAvailable;
+async function checkYtDlpAvailable(bypassCache = false): Promise<boolean> {
+  const report = await probeServerMediaTools({ bypassCache });
+  return report.ytDlpAvailable;
 }
-void checkYtDlpAvailable();
+void probeServerMediaTools({ bypassCache: true }).then((report) => {
+  console.log(
+    `[media-tools] ffmpeg=${report.ffmpeg.ready ? report.ffmpeg.version || 'ready' : `MISSING (${report.ffmpeg.error})`} | ffprobe=${report.ffprobe.ready ? report.ffprobe.version || 'ready' : `MISSING (${report.ffprobe.error})`} | yt-dlp=${report.ytDlp.ready ? report.ytDlp.version || 'ready' : `MISSING (${report.ytDlp.error})`}`
+  );
+});
 
 app.get('/api/health', async (_req, res) => {
-  let ffmpegReady = false;
-  try {
-    await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 });
-    ffmpegReady = true;
-  } catch {
-    ffmpegReady = false;
-  }
-  const ytDlpAvailable = await checkYtDlpAvailable();
+  const tools = await probeServerMediaTools({ bypassCache: true });
   res.json({
     ok: true,
-    ffmpegReady,
-    ytDlpAvailable,
+    ffmpegReady: tools.ffmpegReady,
+    ffprobeReady: tools.ffprobeReady,
+    ytDlpAvailable: tools.ytDlpAvailable,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
     youtubeApiConfigured: Boolean(process.env.YOUTUBE_API_KEY?.trim()),
+    tools: {
+      ffmpeg: tools.ffmpeg,
+      ffprobe: tools.ffprobe,
+      ytDlp: tools.ytDlp,
+    },
+    checkedAt: tools.checkedAt,
   });
 });
 
@@ -214,6 +266,8 @@ app.get('/api/state', (_req, res) => {
   const db = readDb();
   res.json({
     episodes: db.episodes,
+    savedChannels: db.savedChannels,
+    savedVideos: db.savedVideos,
     sources: Object.values(db.sources),
     candidatesByEpisode: db.candidatesByEpisode,
     clippedHistory: db.clippedHistory,
@@ -254,7 +308,10 @@ async function probeTermuxBridgeHealth(tunnelUrl?: string): Promise<BridgeHealth
   }
   const started = Date.now();
   try {
-    await assertPublicExternalHost(new URL(valid.baseUrl), { allowProxyFallback: true });
+    await assertPublicExternalHost(new URL(valid.baseUrl), {
+      allowProxyFallback: true,
+      requireCloudflareTunnel: true,
+    });
     let res: globalThis.Response | null = null;
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -351,268 +408,225 @@ async function probeTermuxBridgeHealth(tunnelUrl?: string): Promise<BridgeHealth
 }
 
 function buildTermuxBridgeScript(pairingCode: string, origin: string): string {
-  return `#!/data/data/com.termux/files/usr/bin/bash
-set -e
-NEED_PKG=0
-for bin in node ffmpeg yt-dlp cloudflared; do
-  if ! command -v "$bin" >/dev/null 2>&1; then
-    NEED_PKG=1
-  fi
-done
+  let bridgeCode = '';
+  try {
+    const templatePath = path.join(process.cwd(), 'server', 'bridgeTemplate.txt');
+    bridgeCode = fs.readFileSync(templatePath, 'utf8');
+  } catch {
+    bridgeCode = `console.error('bridge template missing');`;
+  }
+  bridgeCode = bridgeCode
+    .replace('__PAIRING_CODE__', () => pairingCode)
+    .replace('__STUDIO_ORIGIN__', () => origin);
 
-if [ "$NEED_PKG" -eq 1 ]; then
-  echo "=== Installing missing packages for Soheil Clipper Bridge ==="
-  pkg update -y || true
-  pkg install -y nodejs ffmpeg python curl || true
-  command -v yt-dlp >/dev/null 2>&1 || pkg install -y yt-dlp || pip install -U yt-dlp || true
-  command -v cloudflared >/dev/null 2>&1 || pkg install -y cloudflared || (pkg install -y tur-repo && pkg install -y cloudflared) || true
+  const bridgeBase64 = Buffer.from(bridgeCode, 'utf8').toString('base64');
+
+  return `#!/data/data/com.termux/files/usr/bin/bash
+PREFIX_DIR="\${PREFIX:-/data/data/com.termux/files/usr}"
+export DEBIAN_FRONTEND=noninteractive
+
+has_apt_proc() {
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -x apt >/dev/null 2>&1 || pgrep -x apt-get >/dev/null 2>&1 || pgrep -x dpkg >/dev/null 2>&1
+  else
+    ps -e 2>/dev/null | grep -qE '[[:space:]](apt|apt-get|dpkg)$'
+  fi
+}
+
+clear_apt_locks() {
+  if has_apt_proc; then
+    echo ">>> Waiting up to 8s for active apt/dpkg process..."
+    for _i in 1 2 3 4; do
+      has_apt_proc || break
+      sleep 2
+    done
+  fi
+  if has_apt_proc; then
+    echo ">>> Clearing stuck apt/dpkg lock so install cannot freeze..."
+    pkill -9 -x apt >/dev/null 2>&1 || true
+    pkill -9 -x apt-get >/dev/null 2>&1 || true
+    pkill -9 -x dpkg >/dev/null 2>&1 || true
+    pkill -9 -x http >/dev/null 2>&1 || true
+    sleep 1
+  fi
+  rm -f \
+    "\$PREFIX_DIR/var/lib/dpkg/lock-frontend" \
+    "\$PREFIX_DIR/var/lib/dpkg/lock" \
+    "\$PREFIX_DIR/var/lib/apt/lists/lock" \
+    "\$PREFIX_DIR/var/cache/apt/archives/lock" >/dev/null 2>&1 || true
+  DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold >/dev/null 2>&1 || true
+}
+
+node_works() { command -v node >/dev/null 2>&1 && node -e "process.exit(0)" >/dev/null 2>&1; }
+ffmpeg_works() { command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 && ffmpeg -version >/dev/null 2>&1; }
+ytdlp_works() { command -v yt-dlp >/dev/null 2>&1 && yt-dlp --version >/dev/null 2>&1; }
+ytdlp_is_recent() {
+  ytdlp_works || return 1
+  YT_VER=\$(yt-dlp --version 2>/dev/null | head -n1 | cut -d. -f1)
+  [ -n "\$YT_VER" ] && [ "\$YT_VER" -ge 2026 ] 2>/dev/null
+}
+cf_works() { command -v cloudflared >/dev/null 2>&1 && cloudflared --version >/dev/null 2>&1; }
+
+apt_cmd() {
+  clear_apt_locks
+  DEBIAN_FRONTEND=noninteractive apt-get \\
+    -o DPkg::Lock::Timeout=15 \\
+    -o Acquire::Retries=3 \\
+    -o Acquire::http::Timeout=25 \\
+    -o Acquire::https::Timeout=25 \\
+    -o Dpkg::Options::="--force-confdef" \\
+    -o Dpkg::Options::="--force-confold" "\$@"
+}
+
+apt_install_fast() {
+  if command -v apt-get >/dev/null 2>&1; then
+    apt_cmd install -y --no-install-recommends "\$@" && return 0
+    echo ">>> Refreshing Termux package index and fixing broken packages..."
+    apt_cmd update -y || true
+    apt_cmd install -f -y || true
+    apt_cmd install -y --no-install-recommends "\$@" && return 0
+  fi
+  pkg install -y "\$@" || true
+}
+
+if node_works && ffmpeg_works && ytdlp_is_recent && cf_works; then
+  echo "=== All dependencies verified & working (fast boot — skipping apt) ==="
 else
-  echo "=== All dependencies ready (fast boot) ==="
+  echo "=== Checking & repairing Termux dependencies for Soheil Clipper Bridge ==="
+  NEED_SYS_UPGRADE=0
+  if command -v node >/dev/null 2>&1 && ! node_works; then
+    echo ">>> Detected Termux C++ runtime mismatch on node (libc++ out of date) — upgrading base libs..."
+    NEED_SYS_UPGRADE=1
+  fi
+  if command -v ffmpeg >/dev/null 2>&1 && ! ffmpeg_works; then
+    echo ">>> Detected incomplete/broken ffmpeg — repairing dpkg and upgrading libs..."
+    NEED_SYS_UPGRADE=1
+  fi
+  if dpkg --audit 2>/dev/null | grep -q .; then
+    echo ">>> Detected unfinished dpkg packages — running repair..."
+    NEED_SYS_UPGRADE=1
+  fi
+
+  clear_apt_locks
+  if [ "\$NEED_SYS_UPGRADE" -eq 1 ]; then
+    apt_cmd update -y || pkg update -y || true
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a --force-confdef --force-confold || true
+    apt_cmd install -f -y || true
+    echo ">>> Upgrading Termux core packages (libc++ / openssl / libs) — please wait..."
+    apt_cmd upgrade -y || true
+    apt_cmd install -y libc++ || true
+  fi
+
+  if ! node_works; then
+    apt_install_fast libc++ nodejs
+    node_works || apt_cmd install -y --reinstall libc++ nodejs || true
+  fi
+
+  if ! ffmpeg_works; then
+    apt_install_fast ffmpeg
+    if ! ffmpeg_works; then
+      echo ">>> Reinstalling broken ffmpeg package cleanly..."
+      dpkg --remove --force-remove-reinstreq ffmpeg >/dev/null 2>&1 || true
+      apt_cmd install -f -y || true
+      apt_install_fast ffmpeg
+    fi
+  fi
+
+  if ! ytdlp_is_recent; then
+    echo ">>> Installing/updating yt-dlp for latest YouTube compatibility..."
+    apt_install_fast python-yt-dlp || apt_install_fast yt-dlp
+    command -v python >/dev/null 2>&1 || apt_install_fast python
+    python -m pip install -U yt-dlp >/dev/null 2>&1 || pip install -U yt-dlp >/dev/null 2>&1 || true
+  fi
+
+  if ! cf_works; then
+    apt_install_fast cloudflared
+    if ! cf_works; then
+      apt_install_fast tur-repo
+      apt_install_fast cloudflared
+    fi
+  fi
 fi
 
-for bin in node ffmpeg yt-dlp cloudflared; do
-  if ! command -v "$bin" >/dev/null 2>&1; then
-    echo "ERROR: Required Termux dependency '$bin' is missing."
-    echo "Run 'pkg update -y' and 'pkg install -y nodejs ffmpeg python curl yt-dlp cloudflared' manually."
-    exit 1
+FAIL_BIN=""
+node_works || FAIL_BIN="\$FAIL_BIN node"
+ffmpeg_works || FAIL_BIN="\$FAIL_BIN ffmpeg"
+ytdlp_works || FAIL_BIN="\$FAIL_BIN yt-dlp"
+cf_works || FAIL_BIN="\$FAIL_BIN cloudflared"
+
+if [ -n "\$FAIL_BIN" ]; then
+  echo "ERROR: Required Termux dependencies failed to run:\$FAIL_BIN"
+  if command -v node >/dev/null 2>&1 && ! node_works; then
+    echo "--- node diagnostic output ---"
+    node -v 2>&1 || true
   fi
-done
+  echo "Run this repair command in Termux:"
+  echo "  pkill -9 apt apt-get dpkg || true; dpkg --configure -a; apt-get update -y && apt-get upgrade -y && apt-get install -y libc++ nodejs ffmpeg python-yt-dlp cloudflared"
+  exit 1
+fi
 
+pkill -f "soheil-bridge/bridge.mjs" >/dev/null 2>&1 || true
+pkill -f "127.0.0.1:8787" >/dev/null 2>&1 || true
+
+command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+if [ ! -d "\$HOME/storage/shared/Download" ] && command -v termux-setup-storage >/dev/null 2>&1; then
+  echo ">>> درخواست مجوز ذخیره مستقیم در حافظه گوشی (Download/SoheilShorts)..."
+  termux-setup-storage || true
+  sleep 2
+fi
 mkdir -p ~/soheil-bridge
-cat <<'EOF' > ~/soheil-bridge/bridge.mjs
-import http from 'node:http';
-import fs from 'node:fs';
-import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+if [ -d "\$HOME/storage/shared/Download" ]; then
+  mkdir -p "\$HOME/storage/shared/Download/SoheilShorts/Clips" 2>/dev/null || true
+  echo ">>> پوشه ذخیره مستقیم در حافظه گوشی آماده است: Download/SoheilShorts"
+else
+  mkdir -p ~/outputs/clips
+  echo ">>> مجوز حافظه مشترک هنوز فعال نشده؛ فایل‌ها موقتاً در ~/outputs ذخیره می‌شوند."
+fi
+echo "${bridgeBase64}" | base64 -d > ~/soheil-bridge/bridge.mjs
 
-const execFileAsync = promisify(execFile);
-const PAIRING_CODE = '${pairingCode}';
-const STUDIO_ORIGIN = '${origin}';
-const PORT = 8787;
+cat <<'PYEOF' > ~/soheil-bridge/download.py
+import sys, os, subprocess
+url = sys.argv[1] if len(sys.argv) > 1 else ''
+if not url:
+    print(">>> لطفا لینک یوتیوب را وارد کنید:")
+    print("    python3 ~/soheil-bridge/download.py 'https://www.youtube.com/watch?v=...'")
+    sys.exit(1)
+home = os.path.expanduser('~')
+shared_dl = os.path.join(home, 'storage', 'shared', 'Download')
+if os.path.isdir(shared_dl):
+    out_dir = os.path.join(shared_dl, 'SoheilShorts')
+    print(f">>> ذخیره مستقیم در حافظه گوشی: {out_dir}")
+else:
+    out_dir = os.path.join(home, 'outputs')
+    print(f">>> مجوز حافظه گوشی فعال نیست؛ ذخیره موقت در: {out_dir}")
+os.makedirs(out_dir, exist_ok=True)
+base_cmd = [
+    'yt-dlp',
+    '--newline', '--no-part', '--no-playlist',
+    '--js-runtimes', 'node',
+    '--socket-timeout', '30',
+    '-f', 'bv*[height<=720][filesize<1500M][ext=mp4]+ba[ext=m4a]/bv*[height<=720][filesize_approx<1500M][ext=mp4]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/best[height<=720]',
+    '--merge-output-format', 'mp4',
+    '-o', os.path.join(out_dir, '%(title).90B [%(id)s].%(ext)s'),
+]
+for ck in ['/sdcard/Download/cookies.txt', os.path.join(home, 'storage', 'shared', 'Download', 'cookies.txt'), os.path.join(home, 'soheil-bridge', 'cookies.txt'), os.path.join(home, 'cookies.txt')]:
+    if os.path.exists(ck) and os.path.getsize(ck) > 20:
+        base_cmd.extend(['--cookies', ck])
+        print(f">>> استفاده از فایل کوکی: {ck}")
+        break
 
-function fmtHms(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  return h > 0
-    ? [h, m, r].map((v) => String(v).padStart(2, '0')).join(':')
-    : [m, r].map((v) => String(v).padStart(2, '0')).join(':');
-}
+rc = subprocess.run(base_cmd + [url]).returncode
+if rc != 0:
+    print(">>> تلاش مجدد با حل‌کننده چالش JS (ejs:github)...")
+    rc = subprocess.run(base_cmd + ['--remote-components', 'ejs:github', url]).returncode
 
-function isValidYt(ytUrl) {
-  return /^https:\\/\\/(www\\.|m\\.)?(youtube\\.com|youtu\\.be)\\//i.test(ytUrl);
-}
+if rc == 0:
+    print(f">>> دانلود کامل شد ({out_dir})! به اپ برگردید و دکمه «اسکن فایل‌های گوشی» را بزنید.")
+else:
+    print(">>> دانلود ناموفق بود. اگر یوتیوب خطای تایید ربات (کپچا) داد، فایل cookies.txt معتبر را در /sdcard/Download/cookies.txt قرار دهید.")
+PYEOF
 
-function setCorsHeaders(req, res) {
-  const origin = req.headers.origin;
-  res.setHeader('Access-Control-Allow-Origin', origin ? String(origin) : '*');
-  if (origin) res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-pairing-code');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type');
-  res.setHeader('Access-Control-Allow-Private-Network', 'true');
-  res.setHeader('Access-Control-Max-Age', '86400');
-}
-
-const server = http.createServer(async (req, res) => {
-  setCorsHeaders(req, res);
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    res.end();
-    return;
-  }
-  const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-  if (reqUrl.pathname === '/health') {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-    res.end(JSON.stringify({ ok: true, version: 2, cors: true, capabilities: ['clip', 'audio', 'info'] }));
-    return;
-  }
-
-  if (reqUrl.pathname === '/info') {
-    if (req.headers['x-pairing-code'] !== PAIRING_CODE) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
-      return;
-    }
-    const ytUrl = reqUrl.searchParams.get('url') || '';
-    if (!isValidYt(ytUrl)) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid YouTube URL' }));
-      return;
-    }
-    try {
-      const { stdout } = await execFileAsync('yt-dlp', [
-        '--dump-single-json', '--no-warnings', '--skip-download', ytUrl
-      ], { timeout: 25000, maxBuffer: 8 * 1024 * 1024 });
-      const meta = JSON.parse(stdout);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ title: meta.title || '', duration: meta.duration || 0 }));
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err?.message || 'yt-dlp info failed' }));
-    }
-    return;
-  }
-
-  if (reqUrl.pathname === '/audio') {
-    if (req.headers['x-pairing-code'] !== PAIRING_CODE) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
-      return;
-    }
-    const ytUrl = reqUrl.searchParams.get('url') || '';
-    if (!isValidYt(ytUrl)) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid YouTube URL' }));
-      return;
-    }
-    const tmpBase = path.join(process.env.HOME || '/tmp', 'soheil-bridge', 'audio_' + Date.now());
-    const tmpRaw = tmpBase + '.m4a';
-    const tmpMp3 = tmpBase + '.mp3';
-    try {
-      await execFileAsync('yt-dlp', [
-        '-f', 'ba[abr<=96]/ba/b',
-        '-o', tmpRaw,
-        ytUrl
-      ], { timeout: 110000, maxBuffer: 10 * 1024 * 1024 });
-      await execFileAsync('ffmpeg', [
-        '-y', '-i', tmpRaw, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', tmpMp3
-      ], { timeout: 90000 });
-      const stat = fs.statSync(tmpMp3);
-      res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': String(stat.size) });
-      const stream = fs.createReadStream(tmpMp3);
-      stream.pipe(res);
-      stream.on('close', () => {
-        fs.rmSync(tmpRaw, { force: true });
-        fs.rmSync(tmpMp3, { force: true });
-      });
-    } catch (err) {
-      fs.rmSync(tmpRaw, { force: true });
-      fs.rmSync(tmpMp3, { force: true });
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err?.message || 'yt-dlp audio failed' }));
-    }
-    return;
-  }
-
-  if (reqUrl.pathname === '/clip') {
-    if (req.headers['x-pairing-code'] !== PAIRING_CODE) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
-      return;
-    }
-    const ytUrl = reqUrl.searchParams.get('url') || '';
-    const startSec = Number(reqUrl.searchParams.get('start') || 0);
-    const endSec = Number(reqUrl.searchParams.get('end') || 40);
-    if (!isValidYt(ytUrl)) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Invalid YouTube URL' }));
-      return;
-    }
-    const tmpOut = path.join(process.env.HOME || '/tmp', 'soheil-bridge', 'clip_' + Date.now() + '.mp4');
-    try {
-      const section = '*' + fmtHms(startSec) + '-' + fmtHms(Math.max(startSec + 5, endSec));
-      await execFileAsync('yt-dlp', [
-        '--download-sections', section,
-        '--force-keyframes-at-cuts',
-        '-f', 'bv*[height<=1080]+ba/b[height<=1080]/b',
-        '--merge-output-format', 'mp4',
-        '-o', tmpOut,
-        ytUrl
-      ], { timeout: 110000, maxBuffer: 10 * 1024 * 1024 });
-      const stat = fs.statSync(tmpOut);
-      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(stat.size) });
-      const stream = fs.createReadStream(tmpOut);
-      stream.pipe(res);
-      stream.on('close', () => fs.rmSync(tmpOut, { force: true }));
-    } catch (err) {
-      fs.rmSync(tmpOut, { force: true });
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: err?.message || 'yt-dlp failed' }));
-    }
-    return;
-  }
-  res.writeHead(404);
-  res.end();
-});
-
-server.listen(PORT, '127.0.0.1', () => {
-  console.log('Termux Bridge v2 listening on 127.0.0.1:' + PORT);
-  console.log('>>> DIRECT PHONE MODE READY (CORS + PNA enabled)! Chrome on this phone can connect directly to http://127.0.0.1:' + PORT);
-  console.log('Starting Cloudflare Tunnel using stable HTTP/2 (TCP 443 for mobile/VPN)...');
-  const cf = spawn('cloudflared', ['tunnel', '--no-autoupdate', '--protocol', 'http2', '--url', 'http://127.0.0.1:' + PORT]);
-  let activeUrl = '';
-  let edgeConnected = false;
-  const copyToClipboard = (url) => {
-    execFile('termux-clipboard-set', [url], { timeout: 3000 }, (err) => {
-      if (!err) {
-        console.log('>>> Copied exact tunnel link to clipboard! Just tap Paste in the app.');
-      }
-    });
-  };
-  const register = async (url) => {
-    try {
-      const r = await fetch(STUDIO_ORIGIN + '/api/bridge/register', {
-        method: 'POST',
-        redirect: 'manual',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pairingCode: PAIRING_CODE, tunnelUrl: url })
-      });
-      const ct = String(r.headers.get('content-type') || '').toLowerCase();
-      if (r.status >= 300 && r.status < 400) {
-        console.log('Auto-pair blocked by auth redirect (HTTP ' + r.status + ') — normal on ais-dev preview.');
-        console.log('>>> Paste the TUNNEL LINK manually inside the app modal (Pairing Code: ' + PAIRING_CODE + ').');
-        return;
-      }
-      if (!r.ok || !ct.includes('application/json')) {
-        console.log('Auto-pair returned HTTP ' + r.status + ' (not JSON — normal on ais-dev preview).');
-        console.log('>>> Paste the TUNNEL LINK manually inside the app modal (Pairing Code: ' + PAIRING_CODE + ').');
-        return;
-      }
-      const data = await r.json().catch(() => null);
-      if (data && data.ok === true) {
-        console.log('CONFIRMED: Paired automatically with Studio (Code ' + PAIRING_CODE + ')');
-      } else {
-        console.log('Auto-pair rejected by Studio:', (data && data.error) || 'unknown error');
-        console.log('>>> Copy the updated script from the app if pairing code changed.');
-      }
-    } catch (e) {
-      console.error('Register retry pending:', e?.message);
-    }
-  };
-  const onLog = (chunk) => {
-    const txt = String(chunk);
-    const m = txt.match(/https:\\/\\/[a-z0-9-]+\\.trycloudflare\\.com/i);
-    if (m && m[0] !== activeUrl) {
-      activeUrl = m[0];
-      console.log('\\n==================================================');
-      console.log('TUNNEL LINK (copy full URL):');
-      console.log(activeUrl);
-      console.log('PAIRING CODE: ' + PAIRING_CODE);
-      console.log('==================================================\\n');
-      copyToClipboard(activeUrl);
-      void register(activeUrl);
-    }
-    if (!edgeConnected && /Registered tunnel connection/i.test(txt)) {
-      edgeConnected = true;
-      console.log('>>> CLOUDFLARE EDGE CONNECTED (HTTP/2 ready)! Now tap Connect in the app.');
-    }
-    if (/\\bERR\\b|failed to connect|Unable to establish connection/i.test(txt)) {
-      console.log('[CF]', txt.trim().slice(0, 220));
-    }
-  };
-  cf.stdout.on('data', onLog);
-  cf.stderr.on('data', onLog);
-  cf.on('close', (code) => {
-    console.log('cloudflared exited with code ' + code + ' — run bash ~/soheil.sh again.');
-  });
-  setInterval(() => { if (activeUrl) void register(activeUrl); }, 240000);
-});
-EOF
-
-echo "Starting Soheil Termux Bridge (Keep Termux open or enable Wake Lock)..."
+echo "Starting Soheil Termux Bridge v6 (Smart Pack + Phone Download/SoheilShorts)..."
 node ~/soheil-bridge/bridge.mjs
 `;
 }
@@ -774,7 +788,10 @@ app.post('/api/bridge/register', async (req, res) => {
   }
 
   try {
-    await assertPublicExternalHost(new URL(valid.baseUrl), { allowProxyFallback: true });
+    await assertPublicExternalHost(new URL(valid.baseUrl), {
+      allowProxyFallback: true,
+      requireCloudflareTunnel: true,
+    });
     const bridge = updateDb((d) => {
       d.mobileBridge.tunnelUrl = valid.baseUrl;
       d.mobileBridge.lastSeenAt = new Date().toISOString();
@@ -856,7 +873,10 @@ app.post('/api/bridge/fetch-section', async (req, res) => {
 
   try {
     validateYouTubeUrl(youtubeUrl);
-    await assertPublicExternalHost(new URL(valid.baseUrl), { allowProxyFallback: true });
+    await assertPublicExternalHost(new URL(valid.baseUrl), {
+      allowProxyFallback: true,
+      requireCloudflareTunnel: true,
+    });
 
     const clipEndpoint = `${valid.baseUrl}/clip?url=${encodeURIComponent(youtubeUrl)}&start=${startSec}&end=${endSec}`;
     const extRes = await fetch(clipEndpoint, {
@@ -896,6 +916,10 @@ app.post('/api/bridge/fetch-section', async (req, res) => {
     } finally {
       outStream.end();
       await new Promise<void>((resolve) => outStream.on('close', () => resolve()));
+    }
+
+    if (totalBytes < 4096) {
+      throw new Error('فایل ویدیویی دریافتی از Termux خالی یا ۰ بایت بود. مطمئن شوید yt-dlp در گوشی آپدیت است.');
     }
 
     const probe = await normalizeUploadedMediaToMp4(rawTempPath, finalPath);
@@ -944,6 +968,488 @@ app.post('/api/bridge/fetch-section', async (req, res) => {
   }
 });
 
+app.get('/api/bridge/termux-files', async (_req, res) => {
+  const db = readDb();
+  const tunnelUrl = db.mobileBridge.tunnelUrl;
+  if (!tunnelUrl) {
+    res.json({ ok: false, offline: true, files: [], error: 'پل Termux متصل نیست.' });
+    return;
+  }
+  const valid = validateBridgeTunnelUrl(tunnelUrl);
+  if (!valid.ok) {
+    res.status(400).json({ error: valid.error });
+    return;
+  }
+  try {
+    await assertPublicExternalHost(new URL(valid.baseUrl), {
+      allowProxyFallback: true,
+      requireCloudflareTunnel: true,
+    });
+    const extRes = await fetch(`${valid.baseUrl}/files`, {
+      headers: { 'x-pairing-code': db.mobileBridge.pairingCode },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!extRes.ok) {
+      const errTxt = await extRes.text().catch(() => '');
+      let errMsg = `پاسخ Termux ناموفق بود (HTTP ${extRes.status})`;
+      try {
+        const parsed = JSON.parse(errTxt) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {}
+      res.status(extRes.status).json({ error: errMsg });
+      return;
+    }
+    const data = await extRes.json();
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'ارتباط با پل Termux برقرار نشد.' });
+  }
+});
+
+app.post('/api/bridge/termux-ingest-file', async (req, res) => {
+  const { filePath, fileName, tuning } = req.body as {
+    filePath?: string;
+    fileName?: string;
+    tuning?: PromptTuningConfig;
+  };
+  if (!filePath) {
+    res.status(400).json({ error: 'مسیر فایل در Termux مشخص نشده است.' });
+    return;
+  }
+  const db = readDb();
+  const tunnelUrl = db.mobileBridge.tunnelUrl;
+  if (!tunnelUrl) {
+    res.status(422).json({ error: 'پل Termux متصل نیست.' });
+    return;
+  }
+  const valid = validateBridgeTunnelUrl(tunnelUrl);
+  if (!valid.ok) {
+    res.status(400).json({ error: valid.error });
+    return;
+  }
+
+  const log = beginTimedServerLog({
+    source: 'termux',
+    stage: 'تحلیل فایل محلی Termux',
+    title: `استخراج صوت و تحلیل فایل ${fileName || path.basename(filePath)}`,
+    detail: `مسیر گوشی: ${filePath}`,
+    endpoint: '/api/bridge/termux-ingest-file',
+  });
+
+  const tempVideo = resolveSafePath(WORK_DIR, `tmx-ingest-video-${Date.now()}.mp4`);
+  const tempAudio = resolveSafePath(WORK_DIR, `tmx-ingest-audio-${Date.now()}.mp3`);
+  try {
+    await assertPublicExternalHost(new URL(valid.baseUrl), {
+      allowProxyFallback: true,
+      requireCloudflareTunnel: true,
+    });
+
+    // Prefer ultra-fast Smart Pack (/termux-smart-pack: mono audio + pre-seeked JPEG keyframes)
+    // to completely eliminate the 150s phone H.264 re-encoding timeout.
+    type SmartPackResponse = {
+      ok?: boolean;
+      durationSec?: number;
+      width?: number;
+      height?: number;
+      fps?: number;
+      audioMimeType?: string;
+      audioBase64?: string;
+      keyframes?: SmartKeyframeItem[];
+    };
+    let usedSmartPack = false;
+    let smartPackData: SmartPackResponse | null = null;
+    try {
+      const spr = await fetch(
+        `${valid.baseUrl}/termux-smart-pack?path=${encodeURIComponent(filePath)}`,
+        {
+          headers: { 'x-pairing-code': db.mobileBridge.pairingCode },
+          signal: AbortSignal.timeout(90000),
+        }
+      );
+      if (spr.ok) {
+        const parsed = (await spr.json().catch(() => null)) as SmartPackResponse | null;
+        if (parsed?.ok && parsed.audioBase64) {
+          smartPackData = parsed;
+        }
+      }
+    } catch {
+      smartPackData = null;
+    }
+
+    let probedWidth = smartPackData?.width || 1280;
+    let probedHeight = smartPackData?.height || 720;
+    let probedFps = smartPackData?.fps || 30;
+    let probedDuration = smartPackData?.durationSec && smartPackData.durationSec > 0 ? smartPackData.durationSec : 0;
+
+    if (!smartPackData) {
+      try {
+        const pr = await fetch(
+          `${valid.baseUrl}/termux-probe?path=${encodeURIComponent(filePath)}&code=${encodeURIComponent(db.mobileBridge.pairingCode)}`,
+          {
+            headers: { 'x-pairing-code': db.mobileBridge.pairingCode },
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        if (pr.ok) {
+          const pd = (await pr.json()) as {
+            ok?: boolean;
+            width?: number;
+            height?: number;
+            fps?: number;
+            durationSec?: number;
+          };
+          if (pd.ok) {
+            if (pd.width) probedWidth = pd.width;
+            if (pd.height) probedHeight = pd.height;
+            if (pd.fps) probedFps = pd.fps;
+            if (pd.durationSec && pd.durationSec > 0) probedDuration = pd.durationSec;
+          }
+        }
+      } catch {
+        // keep probe fallback below
+      }
+    }
+
+    const cleanTitle = fileName ? fileName.replace(/\.[^/.]+$/, '') : path.basename(filePath);
+    const targetEpisodeId = `tmx-${cleanTitle.toLowerCase().replace(/[^a-z0-9_-]/g, '') || Date.now()}`;
+    const portfolioSummary = computePortfolioAnalytics(db.portfolio);
+    let candidates: ClipCandidate[] = [];
+    let silences: Awaited<ReturnType<typeof detectSilences>> = [];
+
+    if (smartPackData && smartPackData.audioBase64) {
+      const cleanAudioB64 = smartPackData.audioBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      fs.writeFileSync(tempAudio, Buffer.from(cleanAudioB64, 'base64'));
+      const audioProbe = await probeAudioOnly(tempAudio).catch(() => ({ durationSec: probedDuration || 60 }));
+      if (probedDuration <= 0) probedDuration = audioProbe.durationSec;
+      silences = await detectSilences(tempAudio, Math.min(audioProbe.durationSec || probedDuration, 3600)).catch(() => []);
+      candidates = await analyzeAudioAndKeyframesWithGemini({
+        audioPath: tempAudio,
+        audioMimeType: smartPackData.audioMimeType || 'audio/mpeg',
+        keyframes: Array.isArray(smartPackData.keyframes) ? smartPackData.keyframes : [],
+        episodeId: targetEpisodeId,
+        episodeTitle: cleanTitle,
+        durationSec: probedDuration || audioProbe.durationSec,
+        silences,
+        tuning,
+        clippedHistory: db.clippedHistory,
+        portfolioEntries: db.portfolio,
+        portfolioSummary,
+      });
+      usedSmartPack = true;
+    } else {
+      const audioRes = await fetch(
+        `${valid.baseUrl}/termux-audio?path=${encodeURIComponent(filePath)}`,
+        {
+          headers: { 'x-pairing-code': db.mobileBridge.pairingCode },
+          signal: AbortSignal.timeout(120000),
+        }
+      );
+      if (!audioRes.ok || !audioRes.body) {
+        const errTxt = await audioRes.text().catch(() => '');
+        let errMsg = `HTTP ${audioRes.status}`;
+        try {
+          const parsed = JSON.parse(errTxt) as { error?: string };
+          if (parsed.error) errMsg = parsed.error;
+        } catch {}
+        throw new Error(`دریافت فایل از Termux ناموفق بود (${errMsg}).`);
+      }
+      const audioCt = (audioRes.headers.get('content-type') || '').toLowerCase();
+      if (audioCt.includes('application/json') || audioCt.includes('text/html')) {
+        const errTxt = await audioRes.text().catch(() => '');
+        let errMsg = 'پاسخ غیرصوتی از Termux دریافت شد.';
+        try {
+          const parsed = JSON.parse(errTxt) as { error?: string };
+          if (parsed.error) errMsg = parsed.error;
+        } catch {}
+        throw new Error(errMsg);
+      }
+      const reader = audioRes.body.getReader();
+      const outStream = fs.createWriteStream(tempAudio);
+      let totalBytes = 0;
+      const maxAudioBytes = 120 * 1024 * 1024;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > maxAudioBytes) {
+              await reader.cancel().catch(() => {});
+              throw new Error('حجم فایل صوتی دریافتی از حد مجاز (۱۲۰ مگابایت) بیشتر است.');
+            }
+            outStream.write(Buffer.from(value));
+          }
+        }
+        outStream.end();
+        await new Promise<void>((resolve, reject) => {
+          outStream.on('close', () => resolve());
+          outStream.on('error', reject);
+        });
+      } catch (streamErr) {
+        outStream.destroy();
+        throw streamErr;
+      }
+
+      const audioProbe = await probeAudioOnly(tempAudio);
+      if (probedDuration <= 0) probedDuration = audioProbe.durationSec;
+      silences = await detectSilences(tempAudio, Math.min(audioProbe.durationSec, 3600));
+      candidates = await analyzeAudioFileWithGemini({
+        audioPath: tempAudio,
+        episodeId: targetEpisodeId,
+        episodeTitle: cleanTitle,
+        durationSec: probedDuration || audioProbe.durationSec,
+        silences,
+        tuning,
+        clippedHistory: db.clippedHistory,
+        portfolioEntries: db.portfolio,
+        portfolioSummary,
+      });
+    }
+
+    const sourceId = `src-tmx-${Date.now()}`;
+    const virtualSource: MediaSourceInfo = {
+      sourceId,
+      filename: fileName || path.basename(filePath),
+      originalName: fileName || path.basename(filePath),
+      durationSec: probedDuration || 1800,
+      width: probedWidth,
+      height: probedHeight,
+      hasAudio: true,
+      fps: probedFps,
+      silences,
+      streamUrl: `${valid.baseUrl}/termux-file?path=${encodeURIComponent(filePath)}&code=${encodeURIComponent(db.mobileBridge.pairingCode)}`,
+      isTermuxRemote: true,
+      termuxFilePath: filePath,
+    };
+
+    updateDb((d) => {
+      d.sources[sourceId] = virtualSource;
+      d.candidatesByEpisode[targetEpisodeId] = candidates;
+    });
+
+    log.succeed({
+      detail: `${usedSmartPack ? 'تحلیل سریع بسته هوشمند (صوت + فریم‌های کلیدی)' : 'تحلیل صوت'} از گوشی انجام شد (${candidates.length} لحظه وایرال).`,
+      httpStatus: 200,
+    });
+
+    res.json({
+      ok: true,
+      episodeId: targetEpisodeId,
+      episodeTitle: cleanTitle,
+      source: virtualSource,
+      candidates,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'خطا در تحلیل فایل Termux';
+    log.fail({ detail: msg, httpStatus: 500 });
+    res.status(500).json({ error: msg });
+  } finally {
+    fs.rmSync(tempVideo, { force: true });
+    fs.rmSync(tempAudio, { force: true });
+  }
+});
+
+app.post('/api/bridge/termux-slice', async (req, res) => {
+  const { filePath, startSec, endSec, clipTitle } = req.body as {
+    filePath?: string;
+    startSec?: number;
+    endSec?: number;
+    clipTitle?: string;
+  };
+  if (!filePath) {
+    res.status(400).json({ error: 'مسیر فایل مشخص نشده است.' });
+    return;
+  }
+  const db = readDb();
+  const tunnelUrl = db.mobileBridge.tunnelUrl;
+  if (!tunnelUrl) {
+    res.status(422).json({ error: 'پل Termux متصل نیست.' });
+    return;
+  }
+  const valid = validateBridgeTunnelUrl(tunnelUrl);
+  if (!valid.ok) {
+    res.status(400).json({ error: valid.error });
+    return;
+  }
+
+  const s = Math.max(0, Math.floor(Number(startSec || 0)));
+  const e = Math.max(s + 5, Math.ceil(Number(endSec || s + 35)));
+
+  const sourceId = `src-slice-${Date.now()}`;
+  const safeFilename = `${sourceId}.mp4`;
+  const finalPath = resolveSafePath(UPLOADS_DIR, safeFilename);
+
+  try {
+    await assertPublicExternalHost(new URL(valid.baseUrl), {
+      allowProxyFallback: true,
+      requireCloudflareTunnel: true,
+    });
+    const extRes = await fetch(
+      `${valid.baseUrl}/termux-slice?path=${encodeURIComponent(filePath)}&start=${s}&end=${e}`,
+      {
+        headers: { 'x-pairing-code': db.mobileBridge.pairingCode },
+        signal: AbortSignal.timeout(90000),
+      }
+    );
+    if (!extRes.ok || !extRes.body) {
+      const errTxt = await extRes.text().catch(() => '');
+      let errMsg = `HTTP ${extRes.status}`;
+      try {
+        const parsed = JSON.parse(errTxt) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {}
+      throw new Error(`برش در Termux انجام نشد (${errMsg}).`);
+    }
+    const sliceCt = (extRes.headers.get('content-type') || '').toLowerCase();
+    if (sliceCt.includes('application/json') || sliceCt.includes('text/html')) {
+      const errTxt = await extRes.text().catch(() => '');
+      let errMsg = 'پاسخ غیر‌ویدیویی از Termux دریافت شد.';
+      try {
+        const parsed = JSON.parse(errTxt) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {}
+      throw new Error(errMsg);
+    }
+    const reader = extRes.body.getReader();
+    const outStream = fs.createWriteStream(finalPath);
+    let totalBytes = 0;
+    const maxSliceBytes = 250 * 1024 * 1024;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxSliceBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error('حجم برش ویدیو از حد مجاز (۲۵۰ مگابایت) بیشتر است.');
+          }
+          outStream.write(Buffer.from(value));
+        }
+      }
+      outStream.end();
+      await new Promise<void>((resolve, reject) => {
+        outStream.on('close', () => resolve());
+        outStream.on('error', reject);
+      });
+    } catch (streamErr) {
+      outStream.destroy();
+      throw streamErr;
+    }
+
+    const probe = await probeMedia(finalPath);
+    const silences = await detectSilences(finalPath, probe.durationSec);
+
+    const sourceInfo: MediaSourceInfo = {
+      sourceId,
+      filename: safeFilename,
+      originalName: `${clipTitle || 'برش Termux'}.mp4`,
+      durationSec: probe.durationSec,
+      width: probe.width,
+      height: probe.height,
+      hasAudio: probe.hasAudio,
+      fps: probe.fps,
+      silences,
+      streamUrl: `/api/media/stream/${sourceId}`,
+      isRecordedClip: true,
+      recordedFromRange: { startSec: s, endSec: e },
+    };
+
+    updateDb((d) => {
+      d.sources[sourceId] = sourceInfo;
+    });
+
+    res.json({ ok: true, source: sourceInfo });
+  } catch (err) {
+    fs.rmSync(finalPath, { force: true });
+    res.status(500).json({ error: err instanceof Error ? err.message : 'خطا در برش فایل با Termux' });
+  }
+});
+
+app.post('/api/bridge/download-termux', async (req, res) => {
+  const { url } = req.body as { url?: string };
+  if (!url) {
+    res.status(400).json({ error: 'لینک یوتیوب ارسال نشده است.' });
+    return;
+  }
+  const db = readDb();
+  const tunnelUrl = db.mobileBridge.tunnelUrl;
+  if (!tunnelUrl) {
+    res.status(422).json({ error: 'پل Termux متصل نیست.' });
+    return;
+  }
+  const valid = validateBridgeTunnelUrl(tunnelUrl);
+  if (!valid.ok) {
+    res.status(400).json({ error: valid.error });
+    return;
+  }
+  try {
+    await assertPublicExternalHost(new URL(valid.baseUrl), {
+      allowProxyFallback: true,
+      requireCloudflareTunnel: true,
+    });
+    const extRes = await fetch(`${valid.baseUrl}/download-episode?url=${encodeURIComponent(url)}`, {
+      headers: { 'x-pairing-code': db.mobileBridge.pairingCode },
+      signal: AbortSignal.timeout(10000),
+    });
+    const rawTxt = await extRes.text().catch(() => '');
+    let parsed: { error?: string } & Record<string, unknown> = {};
+    try {
+      parsed = JSON.parse(rawTxt) as { error?: string } & Record<string, unknown>;
+    } catch {
+      if (!extRes.ok) {
+        res.status(extRes.status).json({ error: `پاسخ دانلودر Termux ناموفق بود (HTTP ${extRes.status}).` });
+        return;
+      }
+    }
+    if (!extRes.ok) {
+      res.status(extRes.status).json({
+        error: parsed.error || `پاسخ دانلودر Termux ناموفق بود (HTTP ${extRes.status}).`,
+      });
+      return;
+    }
+    res.json(parsed);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'ارتباط با دانلودر Termux ناموفق بود.' });
+  }
+});
+
+app.get('/api/bridge/download-status', async (req, res) => {
+  const downloadId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+  const db = readDb();
+  const tunnelUrl = db.mobileBridge.tunnelUrl;
+  if (!tunnelUrl) {
+    res.status(422).json({ error: 'پل Termux متصل نیست.' });
+    return;
+  }
+  const valid = validateBridgeTunnelUrl(tunnelUrl);
+  if (!valid.ok) {
+    res.status(400).json({ error: valid.error });
+    return;
+  }
+  try {
+    await assertPublicExternalHost(new URL(valid.baseUrl), {
+      allowProxyFallback: true,
+      requireCloudflareTunnel: true,
+    });
+    const extRes = await fetch(
+      `${valid.baseUrl}/download-status?id=${encodeURIComponent(downloadId)}&code=${encodeURIComponent(db.mobileBridge.pairingCode)}`,
+      {
+        headers: { 'x-pairing-code': db.mobileBridge.pairingCode },
+        signal: AbortSignal.timeout(7000),
+      }
+    );
+    const data = await extRes.json().catch(() => ({}));
+    if (!extRes.ok) {
+      res.status(extRes.status).json(data);
+      return;
+    }
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'دریافت وضعیت دانلود ناموفق بود.' });
+  }
+});
+
 const episodesFeedCache = new Map<string, { expiresAt: number; payload: unknown }>();
 const EPISODES_CACHE_TTL_MS = 5 * 60 * 1000;
 
@@ -957,26 +1463,435 @@ app.get('/api/channel/episodes', async (req, res) => {
     const cacheKey = handle.toLowerCase();
     const cached = episodesFeedCache.get(cacheKey);
     if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      const snapshot = readDb();
       res.setHeader('Cache-Control', 'private, max-age=120');
-      res.json(cached.payload);
+      res.json({
+        ...(cached.payload as Record<string, unknown>),
+        savedChannels: snapshot.savedChannels,
+        savedVideos: snapshot.savedVideos,
+      });
       return;
     }
 
     const result = await fetchSoheilChannelEpisodes(handle);
+    const nowIso = new Date().toISOString();
+    const synced = updateDb((db) => {
+      db.episodes = result.episodes;
+      if (cacheKey === '@soheileghtesadi-official' && result.episodes.length > 0) {
+        const recId = 'soheileghtesadi-official';
+        for (const ep of result.episodes) {
+          const sv: SavedVideo = {
+            videoId: ep.videoId,
+            channelRecordId: recId,
+            channelTitle: ep.channelTitle || 'Soheil Eghtesadi',
+            title: ep.title,
+            publishedAt: ep.publishedAt,
+            thumbnailUrl: ep.thumbnailUrl,
+            url: ep.url,
+            durationHintSec: ep.durationHintSec,
+            isLiveFetched: ep.isLiveFetched,
+            addedAt: nowIso,
+          };
+          const vIdx = db.savedVideos.findIndex((v) => v.videoId === sv.videoId);
+          if (vIdx >= 0) {
+            db.savedVideos[vIdx] = { ...db.savedVideos[vIdx], ...sv };
+          } else {
+            db.savedVideos.push(sv);
+          }
+        }
+        const chIdx = db.savedChannels.findIndex((c) => c.id === recId);
+        if (chIdx >= 0) {
+          db.savedChannels[chIdx] = {
+            ...db.savedChannels[chIdx],
+            lastSyncedAt: nowIso,
+            videoCount: db.savedVideos.filter((v) => v.channelRecordId === recId).length,
+          };
+        }
+      }
+      return {
+        savedChannels: db.savedChannels,
+        savedVideos: db.savedVideos,
+      };
+    });
+
     episodesFeedCache.set(cacheKey, {
       expiresAt: Date.now() + EPISODES_CACHE_TTL_MS,
       payload: result,
     });
-    updateDb((db) => {
-      db.episodes = result.episodes;
-    });
     res.setHeader('Cache-Control', 'private, max-age=120');
-    res.json(result);
+    res.json({
+      ...result,
+      savedChannels: synced.savedChannels,
+      savedVideos: synced.savedVideos,
+    });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'خطا در اسکن کانال یوتیوب.',
     });
   }
+});
+
+// Multi-channel & video library management
+app.get('/api/channels', (_req, res) => {
+  const db = readDb();
+  res.json({
+    savedChannels: db.savedChannels,
+    savedVideos: db.savedVideos,
+  });
+});
+
+app.post('/api/channels', async (req, res) => {
+  try {
+    const rawInput = typeof req.body?.urlOrHandle === 'string' ? req.body.urlOrHandle.trim() : '';
+    const category = typeof req.body?.category === 'string' ? req.body.category.trim().slice(0, 60) : '';
+    if (!rawInput) {
+      res.status(400).json({ error: 'لینک ویدیو، لینک کانال یا @handle یوتیوب را وارد کنید.' });
+      return;
+    }
+
+    const resolved = await resolveAndFetchYouTubeChannelOrVideo(rawInput);
+    const nowIso = new Date().toISOString();
+
+    const saved = updateDb((db) => {
+      const existingIdx = db.savedChannels.findIndex(
+        (c) =>
+          c.id === resolved.channelRecordId ||
+          (resolved.channelId && c.channelId === resolved.channelId) ||
+          c.handle.toLowerCase() === resolved.handle.toLowerCase()
+      );
+      const recordId = existingIdx >= 0 ? db.savedChannels[existingIdx].id : resolved.channelRecordId;
+
+      // Merge episodes into savedVideos without duplicates
+      const newVideos: SavedVideo[] = resolved.episodes.map((ep) => ({
+        videoId: ep.videoId,
+        channelRecordId: recordId,
+        channelTitle: resolved.channelTitle,
+        title: ep.title,
+        publishedAt: ep.publishedAt,
+        thumbnailUrl: ep.thumbnailUrl,
+        url: ep.url,
+        durationHintSec: ep.durationHintSec,
+        isLiveFetched: ep.isLiveFetched,
+        addedAt: nowIso,
+      }));
+
+      for (const nv of newVideos) {
+        const vIdx = db.savedVideos.findIndex((v) => v.videoId === nv.videoId);
+        if (vIdx >= 0) {
+          db.savedVideos[vIdx] = { ...db.savedVideos[vIdx], ...nv };
+        } else {
+          db.savedVideos.unshift(nv);
+        }
+      }
+
+      const channelVideoCount = db.savedVideos.filter((v) => v.channelRecordId === recordId).length;
+      const channelObj: SavedChannel = {
+        id: recordId,
+        handle: resolved.handle,
+        channelId: resolved.channelId || (existingIdx >= 0 ? db.savedChannels[existingIdx].channelId : undefined),
+        title: resolved.channelTitle,
+        url: resolved.channelUrl,
+        thumbnailUrl:
+          resolved.thumbnailUrl || (existingIdx >= 0 ? db.savedChannels[existingIdx].thumbnailUrl : undefined),
+        category: category || (existingIdx >= 0 ? db.savedChannels[existingIdx].category : undefined),
+        addedAt: existingIdx >= 0 ? db.savedChannels[existingIdx].addedAt : nowIso,
+        lastSyncedAt: nowIso,
+        videoCount: channelVideoCount,
+      };
+
+      if (existingIdx >= 0) {
+        db.savedChannels[existingIdx] = channelObj;
+      } else {
+        db.savedChannels.unshift(channelObj);
+      }
+
+      return {
+        channel: channelObj,
+        savedChannels: db.savedChannels,
+        savedVideos: db.savedVideos,
+      };
+    });
+
+    res.json({
+      ...saved,
+      episodes: resolved.episodes,
+      addedVideo: resolved.addedVideo,
+      notice: resolved.notice,
+      sourceMode: resolved.sourceMode,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'ثبت کانال یا ویدیو انجام نشد.',
+    });
+  }
+});
+
+app.post('/api/channels/:id/sync', async (req, res) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const db = readDb();
+    const ch = db.savedChannels.find((c) => c.id === id);
+    if (!ch) {
+      res.status(404).json({ error: 'کانال درخواستی در فهرست ذخیره‌شده یافت نشد.' });
+      return;
+    }
+    const targetInput = ch.channelId ? `https://www.youtube.com/channel/${ch.channelId}` : ch.url || ch.handle;
+    const resolved = await resolveAndFetchYouTubeChannelOrVideo(targetInput);
+    const nowIso = new Date().toISOString();
+
+    const updated = updateDb((draft) => {
+      const idx = draft.savedChannels.findIndex((c) => c.id === id);
+      for (const ep of resolved.episodes) {
+        const sv: SavedVideo = {
+          videoId: ep.videoId,
+          channelRecordId: id,
+          channelTitle: resolved.channelTitle || ch.title,
+          title: ep.title,
+          publishedAt: ep.publishedAt,
+          thumbnailUrl: ep.thumbnailUrl,
+          url: ep.url,
+          durationHintSec: ep.durationHintSec,
+          isLiveFetched: ep.isLiveFetched,
+          addedAt: nowIso,
+        };
+        const vIdx = draft.savedVideos.findIndex((v) => v.videoId === sv.videoId);
+        if (vIdx >= 0) {
+          draft.savedVideos[vIdx] = { ...draft.savedVideos[vIdx], ...sv };
+        } else {
+          draft.savedVideos.unshift(sv);
+        }
+      }
+      const videoCount = draft.savedVideos.filter((v) => v.channelRecordId === id).length;
+      if (idx >= 0) {
+        draft.savedChannels[idx] = {
+          ...draft.savedChannels[idx],
+          channelId: resolved.channelId || ch.channelId,
+          title: resolved.channelTitle || ch.title,
+          thumbnailUrl: resolved.thumbnailUrl || ch.thumbnailUrl,
+          lastSyncedAt: nowIso,
+          videoCount,
+        };
+      }
+      return {
+        channel: idx >= 0 ? draft.savedChannels[idx] : ch,
+        savedChannels: draft.savedChannels,
+        savedVideos: draft.savedVideos,
+      };
+    });
+
+    res.json({
+      ...updated,
+      episodes: resolved.episodes,
+      notice: resolved.notice,
+      sourceMode: resolved.sourceMode,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'همگام‌سازی کانال ناموفق بود.',
+    });
+  }
+});
+
+app.delete('/api/channels/:id', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const removeVideos = req.query.removeVideos !== '0';
+  const result = updateDb((db) => {
+    const before = db.savedChannels.length;
+    db.savedChannels = db.savedChannels.filter((c) => c.id !== id);
+    if (removeVideos) {
+      db.savedVideos = db.savedVideos.filter((v) => v.channelRecordId !== id);
+    }
+    return {
+      removed: db.savedChannels.length < before,
+      savedChannels: db.savedChannels,
+      savedVideos: db.savedVideos,
+    };
+  });
+  res.json(result);
+});
+
+app.post('/api/revenue/pitch', async (req, res) => {
+  try {
+    const rawAudience = String(req.body?.audience || 'iran_creator');
+    const audience: ClientPitchAudience =
+      rawAudience === 'diaspora_farsi' || rawAudience === 'english_global'
+        ? rawAudience
+        : 'iran_creator';
+    const clientName = typeof req.body?.clientName === 'string' ? req.body.clientName.trim().slice(0, 80) : '';
+    const sampleTitle = typeof req.body?.sampleTitle === 'string' ? req.body.sampleTitle.trim().slice(0, 120) : '';
+
+    const pitch = await generateClientPitchWithGemini({
+      audience,
+      clientName,
+      sampleTitle,
+    });
+    res.json({ pitch });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'تولید پیام فروش ناموفق بود.',
+    });
+  }
+});
+
+app.post('/api/revenue/analyze-channel', async (req, res) => {
+  try {
+    const rawInput = typeof req.body?.urlOrHandle === 'string' ? req.body.urlOrHandle.trim() : '';
+    if (!rawInput) {
+      res.status(400).json({ error: 'لینک یا @handle کانال هدف را وارد کنید.' });
+      return;
+    }
+
+    const db = readDb();
+    const matchedSaved = db.savedChannels.find(
+      (c) =>
+        c.url.toLowerCase() === rawInput.toLowerCase() ||
+        c.handle.toLowerCase() === rawInput.toLowerCase() ||
+        c.id.toLowerCase() === rawInput.toLowerCase()
+    );
+
+    let channelTitle = matchedSaved?.title || rawInput;
+    let handle = matchedSaved?.handle || (rawInput.startsWith('@') ? rawInput : '@channel');
+    let targetUrl = matchedSaved?.url || rawInput;
+    let recentTitles: string[] = [];
+
+    if (matchedSaved) {
+      recentTitles = db.savedVideos
+        .filter((v) => v.channelRecordId === matchedSaved.id)
+        .map((v) => v.title)
+        .slice(0, 12);
+    }
+
+    if (recentTitles.length === 0) {
+      const resolved = await resolveAndFetchYouTubeChannelOrVideo(rawInput);
+      channelTitle = resolved.channelTitle;
+      handle = resolved.handle;
+      targetUrl = resolved.channelUrl;
+      recentTitles = resolved.episodes.map((e) => e.title).slice(0, 12);
+    }
+
+    const analysis = await analyzeChannelRevenueWithGemini({
+      channelTitle,
+      handle,
+      targetUrl,
+      recentTitles,
+    });
+    const auditPack = buildSampleAuditPack(analysis);
+    res.json({ analysis, auditPack });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'تحلیل درآمد کانال انجام نشد.',
+    });
+  }
+});
+
+app.get('/api/revenue/crm', (_req, res) => {
+  const db = readDb();
+  res.json({ leads: db.crmLeads });
+});
+
+app.post('/api/revenue/crm', (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 80) : '';
+  const handleOrUrl =
+    typeof req.body?.handleOrUrl === 'string' ? req.body.handleOrUrl.trim().slice(0, 180) : '';
+  if (!name) {
+    res.status(400).json({ error: 'نام مشتری یا کانال را وارد کنید.' });
+    return;
+  }
+
+  const rawStage = String(req.body?.stage || 'new');
+  const stage: CrmLeadStage =
+    rawStage === 'sample_sent' ||
+    rawStage === 'negotiating' ||
+    rawStage === 'active_client' ||
+    rawStage === 'archived'
+      ? rawStage
+      : 'new';
+
+  const rawCurrency = String(req.body?.currency || 'TOMAN');
+  const currency: CrmCurrency = rawCurrency === 'USDT' ? 'USDT' : 'TOMAN';
+  const rawPlatform = String(req.body?.platform || 'YouTube');
+  const platform: CrmLead['platform'] =
+    rawPlatform === 'Instagram' || rawPlatform === 'TikTok' ? rawPlatform : 'YouTube';
+  const dealValue = Math.max(0, Number(req.body?.dealValue) || 0);
+  const defaultFollowUp = new Date(Date.now() + 2 * 86400_000).toISOString().slice(0, 10);
+  const nextFollowUpDate =
+    typeof req.body?.nextFollowUpDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.nextFollowUpDate.trim())
+      ? req.body.nextFollowUpDate.trim()
+      : defaultFollowUp;
+  const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 320) : '';
+  const nowIso = new Date().toISOString();
+
+  const newLead: CrmLead = {
+    id: `crm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    handleOrUrl: handleOrUrl || name,
+    platform,
+    stage,
+    dealValue,
+    currency,
+    nextFollowUpDate,
+    notes,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const leads = updateDb((db) => {
+    db.crmLeads.unshift(newLead);
+    return db.crmLeads;
+  });
+  res.status(201).json({ lead: newLead, leads });
+});
+
+app.patch('/api/revenue/crm/:id', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const result = updateDb((db) => {
+    const idx = db.crmLeads.findIndex((l) => l.id === id);
+    if (idx < 0) return null;
+    const cur = db.crmLeads[idx];
+    const rawStage = req.body?.stage;
+    const stage: CrmLeadStage =
+      rawStage === 'new' ||
+      rawStage === 'sample_sent' ||
+      rawStage === 'negotiating' ||
+      rawStage === 'active_client' ||
+      rawStage === 'archived'
+        ? rawStage
+        : cur.stage;
+    const updated: CrmLead = {
+      ...cur,
+      stage,
+      dealValue:
+        req.body?.dealValue !== undefined ? Math.max(0, Number(req.body.dealValue) || 0) : cur.dealValue,
+      currency:
+        req.body?.currency === 'USDT' || req.body?.currency === 'TOMAN'
+          ? req.body.currency
+          : cur.currency,
+      nextFollowUpDate:
+        typeof req.body?.nextFollowUpDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.nextFollowUpDate.trim())
+          ? req.body.nextFollowUpDate.trim()
+          : cur.nextFollowUpDate,
+      notes: typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 320) : cur.notes,
+      updatedAt: new Date().toISOString(),
+    };
+    db.crmLeads[idx] = updated;
+    return { lead: updated, leads: db.crmLeads };
+  });
+
+  if (!result) {
+    res.status(404).json({ error: 'مشتری پیدا نشد.' });
+    return;
+  }
+  res.json(result);
+});
+
+app.delete('/api/revenue/crm/:id', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const result = updateDb((db) => {
+    const before = db.crmLeads.length;
+    db.crmLeads = db.crmLeads.filter((l) => l.id !== id);
+    return { removed: db.crmLeads.length < before, leads: db.crmLeads };
+  });
+  res.json(result);
 });
 
 app.post('/api/source/upload', upload.single('video'), async (req, res) => {
@@ -1046,6 +1961,9 @@ app.post('/api/source/upload-recorded', upload.single('video'), async (req, res)
   const finalMp4Path = resolveSafePath(UPLOADS_DIR, safeFilename);
 
   try {
+    if (!fs.existsSync(uploaded.path) || uploaded.size < 4096) {
+      throw new Error('فایل دریافتی صفر بایت یا ناقص بود و رندر نشد.');
+    }
     const probe = await normalizeUploadedMediaToMp4(uploaded.path, finalMp4Path);
     const silences = await detectSilences(finalMp4Path, Math.min(probe.durationSec, 600));
 
@@ -1224,7 +2142,7 @@ app.post(
 
 async function assertPublicExternalHost(
   url: URL,
-  options?: { allowProxyFallback?: boolean }
+  options?: { allowProxyFallback?: boolean; requireCloudflareTunnel?: boolean }
 ): Promise<void> {
   const host = url.hostname.toLowerCase();
   if (
@@ -1239,10 +2157,12 @@ async function assertPublicExternalHost(
   }
   if (!host.includes('.') || host.endsWith('-') || host.startsWith('-')) {
     throw new Error(
-      `دامنه «${host}» ناقص یا نامعتبر است. مطمئن شوید کل لینک از https:// تا انتهای .trycloudflare.com کپی شده باشد.`
+      options?.requireCloudflareTunnel
+        ? `دامنه «${host}» ناقص یا نامعتبر است. مطمئن شوید کل لینک از https:// تا انتهای .trycloudflare.com کپی شده باشد.`
+        : `دامنه «${host}» ناقص یا نامعتبر است.`
     );
   }
-  if (!isValidCloudflareTunnelHostname(host)) {
+  if (options?.requireCloudflareTunnel && !isValidCloudflareTunnelHostname(host)) {
     throw new Error('فقط تانل‌های Cloudflare Quick Tunnel با دامنه .trycloudflare.com مجاز هستند.');
   }
   let records = await dns.lookup(host, { all: true }).catch(() => []);
@@ -1432,7 +2352,7 @@ app.post('/api/source/generate-sample', async (_req, res) => {
     };
 
     const sampleEpisodeId = 'sample-studio-ep';
-    const sampleEpisodeTitle = 'اپیزود نمونه استودیو: قانون ۹۰ ثانیه و فیلتر برند سهیل';
+    const sampleEpisodeTitle = 'اپیزود نمونه استودیو: قانون ۹۰ ثانیه و شکار لحظه‌های وایرال';
 
     const sampleCandidates: ClipCandidate[] = [
       {
@@ -1458,7 +2378,7 @@ app.post('/api/source/generate-sample', async (_req, res) => {
         transcriptPreview:
           'ببین رفیق، تو الان دقیقاً در حالت تست هستی و بیشتر آدم‌ها همین‌جا جا می‌زنند. یادت باشه ۷ سال تجربه به من ثابت کرد کسی که تو ۹۰ ثانیه فشار روانی تصمیم احساسی نگیره، کل بازی رو می‌بره.',
         reasonSummary:
-          'شروع مستقیم با شوک ذهنی و عدد ملموس (۷ سال و ۹۰ ثانیه)، بدون حاشیه و کاملاً هم‌راستا با برند شخصی سهیل اقتصادی.',
+          'شروع مستقیم با شوک ذهنی و عدد ملموس (۷ سال و ۹۰ ثانیه)، بدون حاشیه و آماده جذب مخاطب و رشد در الگوریتم شورتس.',
         callouts: [
           {
             id: 'sc-1',
@@ -1537,32 +2457,49 @@ app.post('/api/source/generate-sample', async (_req, res) => {
         status: 'candidate',
       },
       {
-        id: 'sample-cand-3-badpr',
+        id: 'sample-cand-3',
         episodeId: sampleEpisodeId,
         episodeTitle: sampleEpisodeTitle,
-        hookHeadline: 'جنجال تقطیع‌شده درباره روابط (تست فیلتر برند)',
-        category: 'فیلتر Bad PR',
+        hookHeadline: 'چطور تو مذاکره اولین قیمت رو هوشمندانه ببندی؟',
+        category: 'داستان و شوخی',
         startSec: 16.0,
-        endSec: 43.0,
-        flashForwardStartSec: 20.0,
-        flashForwardEndSec: 22.5,
-        flashForwardQuote: 'جمله خارج از کانتکست...',
+        endSec: 44.0,
+        flashForwardStartSec: 22.0,
+        flashForwardEndSec: 24.5,
+        flashForwardQuote: 'کسی که اولین عدد رو با دلیل می‌گه، بازی مذاکره رو می‌بره!',
         scores: {
-          viralPotential: 95,
-          brandSafety: 32,
-          verdict: 'REJECT',
-          rejectionReason:
-            'مردود توسط پلیس برند محمد و سهیل: اگرچه تیتر کلیک‌بیتی ویو می‌گیرد، اما تقطیع خارج از کانتکست باعث سوءبرداشت و آسیب جدی به اعتبار کامیونیتی سهیل می‌شود.',
-          hooksScore: 93,
-          adviceScore: 18,
-          storyScore: 45,
-          cleanControversyScore: 15,
+          viralPotential: 89,
+          brandSafety: 100,
+          verdict: 'PASS',
+          hooksScore: 88,
+          adviceScore: 91,
+          storyScore: 86,
+          cleanControversyScore: 79,
         },
         transcriptPreview:
-          'این بخش به‌طور عمدی برای نمایش عملکرد فیلتر ضد Bad PR قرار داده شده تا ببینید چطور کلیپ‌های پرخطر حتی با ویوی بالا مسدود می‌شوند.',
+          'توی مذاکره هیچ‌وقت نترس از اینکه اولین پیشنهاد رو بدی؛ ولی قبلش عدد رو با یک مثال واقعی و منطق اقتصادی قفل کن تا طرف مقابل روی استاندارد تو مذاکره کنه.',
         reasonSummary:
-          'رد شده توسط Anti-Bad-PR Police؛ تیم رسمی سهیل و محمد چنین کلیپ‌هایی را بدون در نظر گرفتن تعداد ویو رد می‌کند.',
-        callouts: [],
+          'داستان کوتاه و کاربردی از مذاکره مالی با قلاب واضح و ریتم تند مناسب شورتس.',
+        callouts: [
+          {
+            id: 'sc-4',
+            text: 'قانون لنگر قیمتی',
+            subtext: 'اولین عدد مذاکره',
+            startSec: 4.5,
+            endSec: 7.2,
+            style: 'quote',
+          },
+        ],
+        youtubeSeo: {
+          title: 'راز بستن اولین قیمت در مذاکره | سهیل اقتصادی #Shorts',
+          pinnedComment: 'توی مذاکره تو اول قیمت می‌گی یا صبر می‌کنی؟',
+          tags: ['سهیل اقتصادی', 'مذاکره', 'فروش', 'بیزینس', 'Shorts'],
+        },
+        instagramPack: {
+          caption: 'یه تکنیک ساده و واقعی برای مذاکره بهتر و فروش بیشتر.\nسیو کن قبل از جلسه بعدی!',
+          hashtags: ['#سهیل_اقتصادی', '#مذاکره', '#فروش', '#کسب_و_کار'],
+          coverTitle: 'اولین قیمت رو چطور بگی؟',
+        },
         status: 'candidate',
       },
     ];
@@ -1586,6 +2523,23 @@ app.post('/api/source/generate-sample', async (_req, res) => {
         ctaOverlays: cues.ctaOverlays,
         sfxCues: cues.sfxCues,
       };
+      const enrichedSeo = buildBilingualYouTubeSeo(withCues);
+      withCues.youtubeSeo = {
+        title: enrichedSeo.title,
+        titleEn: enrichedSeo.titleEn,
+        description: enrichedSeo.description,
+        descriptionEn: enrichedSeo.descriptionEn,
+        pinnedComment: enrichedSeo.pinnedComment,
+        pinnedCommentEn: enrichedSeo.pinnedCommentEn,
+        tags: enrichedSeo.tags,
+        tagsEn: enrichedSeo.tagsEn,
+        hashtags: enrichedSeo.hashtags,
+        hashtagsEn: enrichedSeo.hashtagsEn,
+        targetAudience: enrichedSeo.targetAudience,
+        algorithmTips: enrichedSeo.algorithmTips,
+        madeForKids: false,
+        categoryId: enrichedSeo.categoryId,
+      };
       return {
         ...withCues,
         recommendedFocusX: 0.5,
@@ -1593,7 +2547,6 @@ app.post('/api/source/generate-sample', async (_req, res) => {
           candidate: withCues,
           clippedHistory: existingDb.clippedHistory,
           portfolioSummary,
-          minBrandSafety: 65,
         }),
       };
     });
@@ -1635,6 +2588,15 @@ app.post('/api/source/yt-dlp', async (req, res) => {
 
     const dl = await attemptYtDlpDownload(youtubeUrl, outPath, { startSec, endSec });
     if (!dl.ok) {
+      logStudioEvent({
+        source: 'system',
+        level: 'warning',
+        stage: 'دانلود مستقیم سرور (yt-dlp)',
+        title: 'دانلود با yt-dlp ناموفق بود',
+        detail: dl.reason || 'اجرای yt-dlp ناموفق بود.',
+        endpoint: '/api/source/yt-dlp',
+        httpStatus: 422,
+      });
       res.status(422).json({
         downloaded: false,
         error: dl.reason,
@@ -1678,6 +2640,54 @@ app.get('/api/media/stream/:sourceId', (req, res) => {
   }
   const filePath = resolveSafePath(UPLOADS_DIR, src.filename);
   serveRangeFile(req, res, filePath, 'video/mp4');
+});
+
+app.get('/api/exports/bundle', (req, res) => {
+  const rawFiles = typeof req.query.files === 'string' ? req.query.files : '';
+  const requestedNames = Array.from(
+    new Set(
+      rawFiles
+        .split(',')
+        .map((s) => path.basename(s.trim()))
+        .filter((s) => s.length > 0 && /\.(mp4|png)$/i.test(s))
+    )
+  ).slice(0, 16);
+
+  if (requestedNames.length === 0) {
+    res.status(400).json({ error: 'حداقل یک فایل خروجی معتبر برای ساخت بسته ZIP انتخاب کنید.' });
+    return;
+  }
+
+  try {
+    const zipEntries: Array<{ name: string; data: Buffer }> = [];
+    for (const fname of requestedNames) {
+      const safePath = resolveSafePath(EXPORTS_DIR, fname);
+      if (fs.existsSync(safePath) && fs.statSync(safePath).isFile()) {
+        zipEntries.push({
+          name: fname,
+          data: fs.readFileSync(safePath),
+        });
+      }
+    }
+
+    if (zipEntries.length === 0) {
+      res.status(404).json({ error: 'فایل‌های درخواستی روی سرور یافت نشدند.' });
+      return;
+    }
+
+    const zipBuffer = buildStoredZipBuffer(zipEntries);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="soheil_shorts_bundle.zip"'
+    );
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    res.send(zipBuffer);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'ساخت فایل فشرده دانلود یکجا ناموفق بود.',
+    });
+  }
 });
 
 app.get('/api/exports/:filename', (req, res) => {
@@ -1793,7 +2803,11 @@ app.get('/api/library/asset/:filename', (req, res) => {
 app.get('/api/library/bgm-preview/:trackId', (req, res) => {
   const raw = req.params.trackId;
   const trackId: BgmTrackId =
-    raw === 'tension_tick' || raw === 'cinematic_rise' || raw === 'phonk_drive'
+    raw === 'tension_tick' ||
+    raw === 'cinematic_rise' ||
+    raw === 'phonk_drive' ||
+    raw === 'lofi_warm' ||
+    raw === 'synth_focus'
       ? raw
       : 'doc_pulse';
   const filename = `preview_${trackId}.wav`;
@@ -1853,30 +2867,155 @@ app.post('/api/analyze/moments', async (req, res) => {
         res.status(404).json({ error: 'فایل ویدیویی انتخاب‌شده پیدا نشد.' });
         return;
       }
+      if (source.isTermuxRemote) {
+        const remoteMsg =
+          'این فایل هنوز روی حافظه گوشی (Termux) است و روی سرور آپلود نشده. لطفاً از تب «Termux» تحلیل را انجام دهید یا ابتدا برش کلیپ را از Termux دریافت کنید.';
+        log.fail({ detail: remoteMsg, httpStatus: 422 });
+        res.status(422).json({ error: remoteMsg });
+        return;
+      }
       const videoPath = resolveSafePath(UPLOADS_DIR, source.filename);
+      const videoStat = fs.statSync(videoPath);
+      const compactVideoPath = resolveSafePath(WORK_DIR, `analyze-compact-${Date.now()}.mp4`);
       const tempAudioPath = resolveSafePath(WORK_DIR, `analyze-${Date.now()}.mp3`);
       try {
-        await extractCompressedAudio(videoPath, tempAudioPath);
-        candidates = await analyzeAudioFileWithGemini({
-          audioPath: tempAudioPath,
-          episodeId: targetEpisodeId,
-          episodeTitle: targetTitle,
-          durationSec: source.durationSec,
-          silences: source.silences,
-          tuning,
-          clippedHistory: snapshotDb.clippedHistory,
-          portfolioEntries: snapshotDb.portfolio,
-          portfolioSummary,
-        });
+        let videoForGemini = videoPath;
+        if (videoStat.size > 90 * 1024 * 1024) {
+          await buildCompactAnalysisVideo(videoPath, compactVideoPath);
+          videoForGemini = compactVideoPath;
+        }
+        try {
+          candidates = await analyzeVideoFileWithGemini({
+            videoPath: videoForGemini,
+            episodeId: targetEpisodeId,
+            episodeTitle: targetTitle,
+            durationSec: source.durationSec,
+            silences: source.silences,
+            tuning,
+            clippedHistory: snapshotDb.clippedHistory,
+            portfolioEntries: snapshotDb.portfolio,
+            portfolioSummary,
+          });
+        } catch (videoErr) {
+          console.warn('Video Gemini analysis failed, falling back to compressed audio:', videoErr);
+          await extractCompressedAudio(videoPath, tempAudioPath);
+          candidates = await analyzeAudioFileWithGemini({
+            audioPath: tempAudioPath,
+            episodeId: targetEpisodeId,
+            episodeTitle: targetTitle,
+            durationSec: source.durationSec,
+            silences: source.silences,
+            tuning,
+            clippedHistory: snapshotDb.clippedHistory,
+            portfolioEntries: snapshotDb.portfolio,
+            portfolioSummary,
+          });
+        }
       } finally {
+        fs.rmSync(compactVideoPath, { force: true });
         fs.rmSync(tempAudioPath, { force: true });
       }
     } else if (youtubeUrl) {
       validateYouTubeUrl(youtubeUrl);
       const canonicalYt = canonicalizeYouTubeWatchUrl(youtubeUrl);
+      const allowDirectYoutube = req.body?.allowDirectYoutube === true;
 
-      let directError: Error | null = null;
-      try {
+      if (!allowDirectYoutube) {
+        // Termux-only mode: NEVER fire direct Gemini/server YouTube requests (avoids bot checks & quota burn)
+        const tunnelUrl = snapshotDb.mobileBridge.tunnelUrl;
+        const termuxHealth = tunnelUrl ? await probeTermuxBridgeHealth(tunnelUrl) : null;
+        if (!tunnelUrl || !termuxHealth?.reachable) {
+          const msg =
+            'ارسال مستقیم لینک یوتیوب غیرفعال است (برای جلوگیری از خطای تایید ربات و سهمیه جمینای). لطفاً فایل اپیزود را از تب «Termux» انتخاب کنید.';
+          log.fail({
+            detail: msg,
+            cause: 'پل Termux از طریق تانل سرور در دسترس نبود و ارسال مستقیم یوتیوب غیرفعال شده است.',
+            suggestion: 'در تب «Termux» روی دکمه «اسکن فایل‌های گوشی» بزنید و اپیزود داخل پوشه outputs را انتخاب کنید.',
+            httpStatus: 422,
+          });
+          res.status(422).json({ error: msg, directDisabled: true });
+          return;
+        }
+        const fallbackAudioPath = resolveSafePath(WORK_DIR, `tmx-audio-${Date.now()}.mp3`);
+        try {
+          logStudioEvent({
+            source: 'termux',
+            level: 'running',
+            stage: 'دریافت صوت از Termux',
+            title: 'استخراج صوت ۳۲kbps از پل Termux گوشی',
+            detail: `درخواست ${tunnelUrl}/audio برای اپیزود ${targetTitle}`,
+            endpoint: '/api/analyze/moments',
+            episodeId: targetEpisodeId,
+          });
+          const audioRes = await fetch(
+            `${tunnelUrl}/audio?url=${encodeURIComponent(canonicalYt)}`,
+            {
+              method: 'GET',
+              redirect: 'manual',
+              headers: { 'x-pairing-code': snapshotDb.mobileBridge.pairingCode },
+              signal: AbortSignal.timeout(130000),
+            }
+          );
+          if (!audioRes.ok || !audioRes.body) {
+            const errTxt = await audioRes.text().catch(() => '');
+            let errMsg = `HTTP ${audioRes.status}`;
+            try {
+              const parsed = JSON.parse(errTxt) as { error?: string };
+              if (parsed.error) errMsg = parsed.error;
+            } catch {}
+            throw new Error(errMsg);
+          }
+          const maxAudioBytes = 55 * 1024 * 1024;
+          const reader = audioRes.body.getReader();
+          const outStream = fs.createWriteStream(fallbackAudioPath);
+          let totalBytes = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                totalBytes += value.byteLength;
+                if (totalBytes > maxAudioBytes) {
+                  await reader.cancel();
+                  throw new Error('حجم صوت دریافتی از ۵۵ مگابایت بیشتر شد.');
+                }
+                outStream.write(Buffer.from(value));
+              }
+            }
+          } finally {
+            outStream.end();
+            await new Promise<void>((resolve) => outStream.on('close', () => resolve()));
+          }
+          const audioProbe = await probeAudioOnly(fallbackAudioPath);
+          const silences = await detectSilences(
+            fallbackAudioPath,
+            Math.min(audioProbe.durationSec, 3600)
+          );
+          candidates = await analyzeAudioFileWithGemini({
+            audioPath: fallbackAudioPath,
+            episodeId: targetEpisodeId,
+            episodeTitle: targetTitle,
+            durationSec: audioProbe.durationSec,
+            silences,
+            tuning,
+            clippedHistory: snapshotDb.clippedHistory,
+            portfolioEntries: snapshotDb.portfolio,
+            portfolioSummary,
+          });
+        } catch (tmxErr) {
+          const tmxMsg = tmxErr instanceof Error ? tmxErr.message : 'خطای صوتی Termux';
+          log.fail({
+            detail: tmxMsg,
+            cause: 'دریافت صوت از یوتیوب در Termux ناموفق بود (معمولاً به خاطر تایید ربات/کپچای یوتیوب).',
+            suggestion: 'فایل اپیزود را از تب «فایل‌های Termux» انتخاب کنید تا بدون کپچا و بدون نیاز به دانلود مجدد تحلیل و برش شود.',
+            httpStatus: 422,
+          });
+          res.status(422).json({ error: tmxMsg, directDisabled: true });
+          return;
+        } finally {
+          fs.rmSync(fallbackAudioPath, { force: true });
+        }
+      } else {
         candidates = await analyzeYouTubeEpisodeWithGemini({
           youtubeUrl: canonicalYt,
           episodeId: targetEpisodeId,
@@ -1886,110 +3025,9 @@ app.post('/api/analyze/moments', async (req, res) => {
           portfolioEntries: snapshotDb.portfolio,
           portfolioSummary,
         });
-      } catch (err) {
-        directError = err instanceof Error ? err : new Error('تحلیل مستقیم یوتیوب ناموفق بود.');
-        logStudioEvent({
-          source: 'gemini',
-          level: 'warning',
-          stage: 'شکار لحظات وایرال',
-          title: 'تلاش تحلیل مستقیم یوتیوب متوقف شد — بررسی مسیر جایگزین Termux',
-          detail: directError.message,
-          cause: 'پردازش مستقیم لینک یوتیوب در جیمینای ممکن است روی برخی ویدیوهای طولانی یا دارای محدودیت خطا بدهد.',
-          suggestion: 'در حال بررسی پل Termux برای دریافت فایل صوتی کم‌حجم اپیزود...',
-          endpoint: '/api/analyze/moments',
-          episodeId: targetEpisodeId,
-        });
-      }
-
-      // Automatic fallback: pull lightweight compressed audio from Termux bridge /audio endpoint
-      if (candidates.length === 0) {
-        const tunnelUrl = snapshotDb.mobileBridge.tunnelUrl;
-        const termuxHealth = tunnelUrl ? await probeTermuxBridgeHealth(tunnelUrl) : null;
-        if (tunnelUrl && termuxHealth?.reachable) {
-          const fallbackAudioPath = resolveSafePath(WORK_DIR, `tmx-audio-${Date.now()}.mp3`);
-          try {
-            logStudioEvent({
-              source: 'termux',
-              level: 'running',
-              stage: 'دریافت صوت جایگزین از Termux',
-              title: 'استخراج صوت ۳۲kbps از پل Termux گوشی',
-              detail: `درخواست ${tunnelUrl}/audio برای اپیزود ${targetTitle}`,
-              endpoint: '/api/analyze/moments',
-              episodeId: targetEpisodeId,
-            });
-            const audioRes = await fetch(
-              `${tunnelUrl}/audio?url=${encodeURIComponent(canonicalYt)}`,
-              {
-                method: 'GET',
-                redirect: 'manual',
-                headers: { 'x-pairing-code': snapshotDb.mobileBridge.pairingCode },
-                signal: AbortSignal.timeout(130000),
-              }
-            );
-            if (!audioRes.ok || !audioRes.body) {
-              throw new Error(
-                `اندپوینت /audio روی Termux پاسخ نداد (HTTP ${audioRes.status}). اگر ~/soheil.sh قدیمی است، یک بار اسکریپت جدید را کپی و اجرا کنید.`
-              );
-            }
-            const maxAudioBytes = 55 * 1024 * 1024;
-            const reader = audioRes.body.getReader();
-            const outStream = fs.createWriteStream(fallbackAudioPath);
-            let totalBytes = 0;
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value) {
-                  totalBytes += value.byteLength;
-                  if (totalBytes > maxAudioBytes) {
-                    await reader.cancel();
-                    throw new Error('حجم صوت دریافتی از ۵۵ مگابایت بیشتر شد.');
-                  }
-                  outStream.write(Buffer.from(value));
-                }
-              }
-            } finally {
-              outStream.end();
-              await new Promise<void>((resolve) => outStream.on('close', () => resolve()));
-            }
-            const audioProbe = await probeMedia(fallbackAudioPath);
-            const silences = await detectSilences(
-              fallbackAudioPath,
-              Math.min(audioProbe.durationSec, 3600)
-            );
-            candidates = await analyzeAudioFileWithGemini({
-              audioPath: fallbackAudioPath,
-              episodeId: targetEpisodeId,
-              episodeTitle: targetTitle,
-              durationSec: audioProbe.durationSec,
-              silences,
-              tuning,
-              clippedHistory: snapshotDb.clippedHistory,
-              portfolioEntries: snapshotDb.portfolio,
-              portfolioSummary,
-            });
-            logStudioEvent({
-              source: 'termux',
-              level: 'success',
-              stage: 'دریافت صوت جایگزین از Termux',
-              title: 'صوت اپیزود از Termux دریافت و با موفقیت تحلیل شد',
-              detail: `مدت صوت: ${audioProbe.durationSec.toFixed(0)} ثانیه · ${candidates.length} کلیپ شکار شد.`,
-              episodeId: targetEpisodeId,
-            });
-          } catch (tmxErr) {
-            const tmxMsg = tmxErr instanceof Error ? tmxErr.message : 'خطای صوتی Termux';
-            throw new Error(
-              `تحلیل مستقیم یوتیوب ناموفق بود (${directError?.message || 'خطا'}) و مسیر جایگزین Termux نیز به خطا خورد: ${tmxMsg}`
-            );
-          } finally {
-            fs.rmSync(fallbackAudioPath, { force: true });
-          }
-        } else if (directError) {
-          throw directError;
-        }
       }
     } else {
-      res.status(400).json({ error: 'لطفاً لینک یوتیوب یا فایل MP4 را انتخاب کنید.' });
+      res.status(400).json({ error: 'لطفاً یک فایل از حافظه Termux یا فایل MP4 انتخاب کنید.' });
       return;
     }
 
@@ -2017,6 +3055,309 @@ app.post('/api/analyze/moments', async (req, res) => {
   }
 });
 
+app.post('/api/analyze/moments-video', upload.single('video'), async (req, res) => {
+  const uploaded = req.file;
+  if (!uploaded) {
+    res.status(400).json({ error: 'فایل ویدیویی برای تحلیل دریافت نشد.' });
+    return;
+  }
+  const youtubeUrl = typeof req.body?.youtubeUrl === 'string' ? req.body.youtubeUrl.trim() : '';
+  const episodeIdRaw = typeof req.body?.episodeId === 'string' ? req.body.episodeId.trim() : '';
+  const episodeTitleRaw = typeof req.body?.episodeTitle === 'string' ? req.body.episodeTitle.trim() : '';
+  let tuning: PromptTuningConfig | undefined;
+  if (typeof req.body?.tuning === 'string' && req.body.tuning.trim()) {
+    try {
+      tuning = JSON.parse(req.body.tuning) as PromptTuningConfig;
+    } catch {
+      // ignore invalid tuning json
+    }
+  }
+
+  const targetEpisodeId =
+    (youtubeUrl ? extractYouTubeVideoId(youtubeUrl) : null) ||
+    episodeIdRaw ||
+    `ep-${Date.now()}`;
+
+  const log = beginTimedServerLog({
+    source: 'termux',
+    stage: 'تحلیل کامل ویدیوی ارسالی (تصویر + صدا)',
+    title: 'شکار لحظات از ویدیوی واقعی MP4',
+    detail: `شروع آنالیز کامل ویدیو (${(uploaded.size / (1024 * 1024)).toFixed(1)} MB) برای ${youtubeUrl || targetEpisodeId}`,
+    endpoint: '/api/analyze/moments-video',
+    episodeId: targetEpisodeId,
+  });
+
+  const compactPath = resolveSafePath(WORK_DIR, `video-compact-${Date.now()}.mp4`);
+  try {
+    if (uploaded.size < 4096) {
+      throw new Error('فایل ویدیویی ارسالی خالی یا ناقص بود.');
+    }
+    let resolvedTitle = episodeTitleRaw;
+    if (
+      youtubeUrl &&
+      (!resolvedTitle ||
+        resolvedTitle === 'اپیزود سهیل اقتصادی' ||
+        resolvedTitle === 'اپیزود پادکست سهیل اقتصادی')
+    ) {
+      const oembedTitle = await resolveYouTubeTitleViaOembed(youtubeUrl);
+      if (oembedTitle) resolvedTitle = oembedTitle;
+    }
+    const targetTitle = resolvedTitle || 'اپیزود پادکست سهیل اقتصادی';
+    const snapshotDb = readDb();
+    const portfolioSummary = computePortfolioAnalytics(snapshotDb.portfolio);
+
+    const videoProbe = await probeMedia(uploaded.path);
+    const silences = await detectSilences(
+      uploaded.path,
+      Math.min(videoProbe.durationSec, 3600)
+    );
+
+    let videoForGemini = uploaded.path;
+    if (uploaded.size > 90 * 1024 * 1024) {
+      await buildCompactAnalysisVideo(uploaded.path, compactPath);
+      videoForGemini = compactPath;
+    }
+
+    const candidates = await analyzeVideoFileWithGemini({
+      videoPath: videoForGemini,
+      episodeId: targetEpisodeId,
+      episodeTitle: targetTitle,
+      durationSec: videoProbe.durationSec,
+      silences,
+      tuning,
+      clippedHistory: snapshotDb.clippedHistory,
+      portfolioEntries: snapshotDb.portfolio,
+      portfolioSummary,
+    });
+
+    updateDb((db) => {
+      db.candidatesByEpisode[targetEpisodeId] = candidates;
+    });
+
+    log.succeed({
+      detail: `${candidates.length} کلیپ وایرال با تحلیل هم‌زمان تصویر و صدا برای «${targetTitle}» شکار شد.`,
+      httpStatus: 200,
+    });
+    res.json({ episodeId: targetEpisodeId, episodeTitle: targetTitle, candidates, videoProbe });
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'تحلیل فایل ویدیویی ارسالی با خطا مواجه شد.';
+    log.fail({ detail: msg, httpStatus: 500 });
+    res.status(500).json({ error: msg });
+  } finally {
+    if (uploaded.path && fs.existsSync(uploaded.path)) {
+      fs.rmSync(uploaded.path, { force: true });
+    }
+    fs.rmSync(compactPath, { force: true });
+  }
+});
+
+app.post('/api/analyze/moments-smart-pack', express.json({ limit: '45mb' }), async (req, res) => {
+  const {
+    audioBase64,
+    audioMimeType,
+    keyframes,
+    durationSec,
+    episodeId,
+    episodeTitle,
+    youtubeUrl,
+    tuning,
+  } = (req.body || {}) as {
+    audioBase64?: string;
+    audioMimeType?: string;
+    keyframes?: SmartKeyframeItem[];
+    durationSec?: number;
+    episodeId?: string;
+    episodeTitle?: string;
+    youtubeUrl?: string;
+    tuning?: PromptTuningConfig;
+  };
+
+  if (!audioBase64 || typeof audioBase64 !== 'string' || audioBase64.length < 100) {
+    res.status(400).json({ error: 'داده صوتی بسته هوشمند (Smart Pack) ارسال نشده یا ناقص است.' });
+    return;
+  }
+
+  const targetEpisodeId =
+    (youtubeUrl ? extractYouTubeVideoId(youtubeUrl) : null) ||
+    (typeof episodeId === 'string' && episodeId.trim() ? episodeId.trim() : '') ||
+    `smart-${Date.now()}`;
+  const targetTitle =
+    (typeof episodeTitle === 'string' && episodeTitle.trim()) || 'اپیزود پادکست سهیل اقتصادی';
+
+  const log = beginTimedServerLog({
+    source: 'termux',
+    stage: 'تحلیل سریع بسته هوشمند (صوت + فریم)',
+    title: `شکار لحظات: ${targetTitle}`,
+    detail: `فریم‌های کلیدی: ${Array.isArray(keyframes) ? keyframes.length : 0} | مدت: ${Math.round(Number(durationSec || 0))}s`,
+    endpoint: '/api/analyze/moments-smart-pack',
+    episodeId: targetEpisodeId,
+  });
+
+  const safeMime = (audioMimeType || 'audio/mpeg').toLowerCase();
+  const ext = safeMime.includes('mp4') || safeMime.includes('m4a')
+    ? '.m4a'
+    : safeMime.includes('wav')
+      ? '.wav'
+      : safeMime.includes('ogg')
+        ? '.ogg'
+        : '.mp3';
+  const tempAudioPath = resolveSafePath(WORK_DIR, `smart-pack-${Date.now()}-${Math.floor(Math.random() * 1000)}${ext}`);
+
+  try {
+    const cleanB64 = audioBase64.replace(/^data:[^;]+;base64,/, '').trim();
+    const audioBuf = Buffer.from(cleanB64, 'base64');
+    if (audioBuf.length < 256) {
+      throw new Error('حجم فایل صوتی بسته هوشمند بسیار کم یا نامعتبر است.');
+    }
+    fs.writeFileSync(tempAudioPath, audioBuf);
+
+    const probed = await probeAudioOnly(tempAudioPath).catch(() => ({
+      durationSec: Number(durationSec || 0),
+    }));
+    const finalDuration =
+      Number.isFinite(Number(durationSec)) && Number(durationSec) > 0
+        ? Number(durationSec)
+        : probed.durationSec > 0
+          ? probed.durationSec
+          : 60;
+
+    const silences = await detectSilences(
+      tempAudioPath,
+      Math.min(finalDuration, 3600)
+    ).catch(() => []);
+
+    const snapshotDb = readDb();
+    const portfolioSummary = computePortfolioAnalytics(snapshotDb.portfolio);
+
+    const candidates = await analyzeAudioAndKeyframesWithGemini({
+      audioPath: tempAudioPath,
+      audioMimeType: safeMime,
+      keyframes: Array.isArray(keyframes) ? keyframes.slice(0, 8) : [],
+      episodeId: targetEpisodeId,
+      episodeTitle: targetTitle,
+      durationSec: finalDuration,
+      silences,
+      tuning,
+      clippedHistory: snapshotDb.clippedHistory,
+      portfolioEntries: snapshotDb.portfolio,
+      portfolioSummary,
+    });
+
+    updateDb((db) => {
+      db.candidatesByEpisode[targetEpisodeId] = candidates;
+    });
+
+    log.succeed({
+      detail: `${candidates.length} کلیپ وایرال با تحلیل سریع صوت + فریم‌های کلیدی برای «${targetTitle}» شکار شد.`,
+      httpStatus: 200,
+    });
+
+    res.json({
+      ok: true,
+      episodeId: targetEpisodeId,
+      episodeTitle: targetTitle,
+      durationSec: finalDuration,
+      candidates,
+    });
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'تحلیل بسته هوشمند (Smart Pack) با خطا مواجه شد.';
+    log.fail({ detail: msg, httpStatus: 500 });
+    res.status(500).json({ error: msg });
+  } finally {
+    fs.rmSync(tempAudioPath, { force: true });
+  }
+});
+
+app.post('/api/analyze/moments-audio', uploadAudio.single('audio'), async (req, res) => {
+  const uploaded = req.file;
+  if (!uploaded) {
+    res.status(400).json({ error: 'فایل صوتی برای تحلیل دریافت نشد.' });
+    return;
+  }
+  const youtubeUrl = typeof req.body?.youtubeUrl === 'string' ? req.body.youtubeUrl.trim() : '';
+  const episodeIdRaw = typeof req.body?.episodeId === 'string' ? req.body.episodeId.trim() : '';
+  const episodeTitleRaw = typeof req.body?.episodeTitle === 'string' ? req.body.episodeTitle.trim() : '';
+  let tuning: PromptTuningConfig | undefined;
+  if (typeof req.body?.tuning === 'string' && req.body.tuning.trim()) {
+    try {
+      tuning = JSON.parse(req.body.tuning) as PromptTuningConfig;
+    } catch {
+      // ignore invalid tuning json
+    }
+  }
+
+  const targetEpisodeId =
+    (youtubeUrl ? extractYouTubeVideoId(youtubeUrl) : null) ||
+    episodeIdRaw ||
+    `ep-${Date.now()}`;
+
+  const log = beginTimedServerLog({
+    source: 'termux',
+    stage: 'تحلیل صوت دریافتی از Termux',
+    title: 'شکار لحظات از صوت ۳۲kbps گوشی',
+    detail: `شروع آنالیز فایل صوتی (${(uploaded.size / 1024).toFixed(0)}KB) برای ${youtubeUrl || targetEpisodeId}`,
+    endpoint: '/api/analyze/moments-audio',
+    episodeId: targetEpisodeId,
+  });
+
+  try {
+    if (uploaded.size < 2048) {
+      throw new Error('فایل صوتی ارسالی از Termux خالی یا ناقص بود.');
+    }
+    let resolvedTitle = episodeTitleRaw;
+    if (
+      youtubeUrl &&
+      (!resolvedTitle ||
+        resolvedTitle === 'اپیزود سهیل اقتصادی' ||
+        resolvedTitle === 'اپیزود پادکست سهیل اقتصادی')
+    ) {
+      const oembedTitle = await resolveYouTubeTitleViaOembed(youtubeUrl);
+      if (oembedTitle) resolvedTitle = oembedTitle;
+    }
+    const targetTitle = resolvedTitle || 'اپیزود پادکست سهیل اقتصادی';
+    const snapshotDb = readDb();
+    const portfolioSummary = computePortfolioAnalytics(snapshotDb.portfolio);
+
+    const audioProbe = await probeAudioOnly(uploaded.path);
+    const silences = await detectSilences(
+      uploaded.path,
+      Math.min(audioProbe.durationSec, 3600)
+    );
+    const candidates = await analyzeAudioFileWithGemini({
+      audioPath: uploaded.path,
+      episodeId: targetEpisodeId,
+      episodeTitle: targetTitle,
+      durationSec: audioProbe.durationSec,
+      silences,
+      tuning,
+      clippedHistory: snapshotDb.clippedHistory,
+      portfolioEntries: snapshotDb.portfolio,
+      portfolioSummary,
+    });
+
+    updateDb((db) => {
+      db.candidatesByEpisode[targetEpisodeId] = candidates;
+    });
+
+    log.succeed({
+      detail: `${candidates.length} کلیپ وایرال از صوت ارسالی Termux برای «${targetTitle}» شکار شد.`,
+      httpStatus: 200,
+    });
+    res.json({ episodeId: targetEpisodeId, episodeTitle: targetTitle, candidates });
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'تحلیل فایل صوتی ارسالی با خطا مواجه شد.';
+    log.fail({ detail: msg, httpStatus: 500 });
+    res.status(500).json({ error: msg });
+  } finally {
+    if (uploaded.path && fs.existsSync(uploaded.path)) {
+      fs.rmSync(uploaded.path, { force: true });
+    }
+  }
+});
+
 app.post('/api/source/auto-frame', async (req, res) => {
   const { sourceId, startSec, endSec } = req.body as {
     sourceId?: string;
@@ -2031,6 +3372,12 @@ app.post('/api/source/auto-frame', async (req, res) => {
   const source = db.sources[sourceId];
   if (!source) {
     res.status(404).json({ error: 'منبع ویدیویی یافت نشد.' });
+    return;
+  }
+  if (source.isTermuxRemote) {
+    res.status(422).json({
+      error: 'این ویدیو هنوز در حافظه گوشی (Termux) است. ابتدا برش این کلیپ را از Termux دریافت کنید تا کادربندی هوشمند انجام شود.',
+    });
     return;
   }
   const sourcePath = resolveSafePath(UPLOADS_DIR, source.filename);
@@ -2086,6 +3433,12 @@ app.post('/api/subtitles/extract', async (req, res) => {
   const source = db.sources[sourceId];
   if (!source) {
     res.status(404).json({ error: 'منبع ویدیویی یافت نشد.' });
+    return;
+  }
+  if (source.isTermuxRemote) {
+    res.status(422).json({
+      error: 'این ویدیو هنوز در حافظه گوشی (Termux) است. ابتدا برش این کلیپ را از Termux دریافت کنید تا زیرنویس دقیق استخراج شود.',
+    });
     return;
   }
 
@@ -2175,6 +3528,184 @@ app.post('/api/social-pack', async (req, res) => {
   }
 });
 
+async function resolveCachedMediaForVisualCue(params: {
+  query: string;
+  motif: VisualCue['motif'];
+}): Promise<{
+  mediaUrl: string;
+  mediaType: 'image' | 'video';
+  libraryAssetId: string;
+  licenseNote: string;
+} | null> {
+  const motifFallbackStudioId: Record<VisualCue['motif'], { id: string; mediaType: 'image' | 'video'; title: string }> = {
+    money_growth: { id: 'studio-vid-finance', mediaType: 'video', title: 'انیمیشن شبکه مالی و پول' },
+    chart_up: { id: 'studio-vid-finance', mediaType: 'video', title: 'انیمیشن رشد و نمودار' },
+    clock_pressure: { id: 'studio-vid-clock', mediaType: 'video', title: 'انیمیشن تایم و ساعت' },
+    brain_focus: { id: 'studio-vid-brain', mediaType: 'video', title: 'انیمیشن تمرکز و ذهن' },
+    warning_trap: { id: 'studio-img-focus', mediaType: 'image', title: 'کارت هشدار خطا' },
+    degree_paper: { id: 'studio-img-growth', mediaType: 'image', title: 'کارت مهارت و رشد' },
+    trophy_win: { id: 'studio-img-wealth', mediaType: 'image', title: 'کارت پیروزی و ثروت' },
+    shock_meme: { id: 'studio-vid-clock', mediaType: 'video', title: 'انیمیشن شوک ریتمیک' },
+  };
+
+  try {
+    const videoItems = await searchStockLibrary(params.query, 'video');
+    const externalFirst =
+      videoItems.find((i) => !i.id.startsWith('studio-')) || videoItems[0];
+    if (externalFirst) {
+      const cached = await cacheLibraryAssetToServer({
+        item: externalFirst,
+        assertPublicHost: assertPublicExternalHost,
+      });
+      return {
+        mediaUrl: cached.localUrl,
+        mediaType: cached.mediaType === 'video' ? 'video' : 'image',
+        libraryAssetId: cached.assetId,
+        licenseNote: externalFirst.license,
+      };
+    }
+  } catch {
+    // Fallback cleanly to image or studio motion asset
+  }
+
+  try {
+    const imageItems = await searchStockLibrary(params.query, 'image');
+    const imgItem = imageItems[0];
+    if (imgItem) {
+      const cached = await cacheLibraryAssetToServer({
+        item: imgItem,
+        assertPublicHost: assertPublicExternalHost,
+      });
+      return {
+        mediaUrl: cached.localUrl,
+        mediaType: cached.mediaType === 'video' ? 'video' : 'image',
+        libraryAssetId: cached.assetId,
+        licenseNote: imgItem.license,
+      };
+    }
+  } catch {
+    // Ignore external failure and fall back to built-in studio asset
+  }
+
+  try {
+    const fallbackMeta = motifFallbackStudioId[params.motif] || motifFallbackStudioId.money_growth;
+    const cached = await cacheLibraryAssetToServer({
+      item: {
+        id: fallbackMeta.id,
+        title: fallbackMeta.title,
+        category: fallbackMeta.mediaType,
+        provider: 'studio_dsp',
+        license: 'دارایی استودیو (بدون کپی‌رایت)',
+        previewUrl: `/api/library/studio-asset/${fallbackMeta.id}`,
+        downloadUrl: `/api/library/studio-asset/${fallbackMeta.id}`,
+      },
+      assertPublicHost: assertPublicExternalHost,
+    });
+    return {
+      mediaUrl: cached.localUrl,
+      mediaType: cached.mediaType === 'video' ? 'video' : 'image',
+      libraryAssetId: cached.assetId,
+      licenseNote: 'دارایی استودیو (بدون کپی‌رایت)',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function enrichVisualCuesWithKeywordBroll(params: {
+  existingCues?: VisualCue[];
+  transcript: string;
+  hookHeadline: string;
+  durationSec: number;
+  category?: string;
+}): Promise<VisualCue[]> {
+  const kwBlueprints = extractKeywordBrollCues({
+    transcript: params.transcript,
+    hookHeadline: params.hookHeadline,
+    durationSec: params.durationSec,
+    category: params.category,
+  });
+
+  const baseCues: Array<VisualCue & { searchQuery?: string }> =
+    params.existingCues && params.existingCues.length > 0
+      ? params.existingCues.slice(0, 3).map((cue, idx) => ({
+          ...cue,
+          searchQuery:
+            kwBlueprints[idx]?.searchQuery ||
+            (cue.motif === 'money_growth'
+              ? 'money cash dollar wealth'
+              : cue.motif === 'clock_pressure'
+                ? 'clock hourglass time countdown'
+                : cue.motif === 'brain_focus'
+                  ? 'brain mindset focus neural'
+                  : 'business chart growth success'),
+        }))
+      : kwBlueprints.map((bp) => ({
+          id: bp.id,
+          title: bp.title,
+          subtitle: bp.subtitle,
+          motif: bp.motif,
+          startSec: bp.startSec,
+          endSec: bp.endSec,
+          boxPosition: bp.boxPosition,
+          searchQuery: bp.searchQuery,
+        }));
+
+  const resolved: VisualCue[] = [];
+  for (const cue of baseCues) {
+    if (cue.mediaUrl && cue.libraryAssetId) {
+      const { searchQuery: _sq, ...clean } = cue;
+      resolved.push(clean);
+      continue;
+    }
+    const cached = await resolveCachedMediaForVisualCue({
+      query: cue.searchQuery || 'business finance growth',
+      motif: cue.motif,
+    });
+    const { searchQuery: _sq, ...clean } = cue;
+    resolved.push(
+      cached
+        ? {
+            ...clean,
+            mediaUrl: cached.mediaUrl,
+            mediaType: cached.mediaType,
+            libraryAssetId: cached.libraryAssetId,
+            licenseNote: cached.licenseNote,
+          }
+        : clean
+    );
+  }
+  return resolved;
+}
+
+app.post('/api/edit/auto-broll', async (req, res) => {
+  const { hookHeadline, transcript, durationSec, category } = req.body as {
+    hookHeadline?: string;
+    transcript?: string;
+    durationSec?: number;
+    category?: string;
+  };
+  try {
+    const visualCues = await enrichVisualCuesWithKeywordBroll({
+      transcript: transcript || '',
+      hookHeadline: hookHeadline || 'نکته کلیدی استراتژیک',
+      durationSec: Number(durationSec || 35),
+      category: category || 'حکمت و بیزینس',
+    });
+    res.json({
+      visualCues,
+      matchedCount: visualCues.filter((c) => Boolean(c.mediaUrl)).length,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error:
+        err instanceof Error
+          ? err.message
+          : 'تولید خودکار ویدیوهای کمکی مرتبط با کلمات کلیدی ناموفق بود.',
+    });
+  }
+});
+
 app.post('/api/edit/ai-enhance', async (req, res) => {
   const { hookHeadline, transcript, durationSec, category, speakerSide } = req.body as {
     hookHeadline: string;
@@ -2191,7 +3722,17 @@ app.post('/api/edit/ai-enhance', async (req, res) => {
       category: category || 'حکمت و بیزینس',
       speakerSide: speakerSide || 'center',
     });
-    res.json(plan);
+    const enrichedVisualCues = await enrichVisualCuesWithKeywordBroll({
+      existingCues: plan.visualCues,
+      transcript: transcript || '',
+      hookHeadline: hookHeadline || 'لحظه طلایی سهیل اقتصادی',
+      durationSec: Number(durationSec || 35),
+      category: category || 'حکمت و بیزینس',
+    });
+    res.json({
+      ...plan,
+      visualCues: enrichedVisualCues,
+    });
   } catch (err) {
     res.status(500).json({
       error:
@@ -2400,6 +3941,12 @@ app.post('/api/render', async (req, res) => {
     });
     return;
   }
+  if (source.isTermuxRemote) {
+    res.status(422).json({
+      error: 'این فایل فقط روی گوشی (Termux) است و هنوز برش آن به سرور منتقل نشده. ابتدا دکمه دریافت برش از Termux را بزنید.',
+    });
+    return;
+  }
 
   const jobId = `job-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
   const initialJob: RenderJobResult = {
@@ -2473,6 +4020,12 @@ app.post('/api/render/batch', (req, res) => {
     if (!itemSource) {
       res.status(404).json({
         error: `برای کلیپ «${item.hookHeadline}» فایل ویدیویی منبع یافت نشد. ابتدا فایل اپیزود را آپلود کنید یا بازه آن را ضبط کنید.`,
+      });
+      return;
+    }
+    if (itemSource.isTermuxRemote) {
+      res.status(422).json({
+        error: `کلیپ «${item.hookHeadline}» هنوز روی گوشی (Termux) است. ابتدا برش آن را از Termux دریافت کنید.`,
       });
       return;
     }
@@ -2625,6 +4178,7 @@ app.post('/api/analytics/insights', async (req, res) => {
         winningPattern: raw.winningFormula,
         nextClipFormula: raw.headline,
         actionSteps: Array.isArray(raw.actionPlan) ? raw.actionPlan : [],
+        nextTopics: Array.isArray(raw.nextTopics) ? raw.nextTopics : [],
       },
     });
   } catch (err) {
@@ -2668,6 +4222,8 @@ app.post('/api/youtube/publish', async (req, res) => {
     madeForKids,
     privacyStatus,
     publishAt,
+    postFirstComment,
+    firstCommentText,
   } = req.body as {
     jobId?: string;
     outputUrl?: string;
@@ -2679,6 +4235,8 @@ app.post('/api/youtube/publish', async (req, res) => {
     madeForKids?: boolean;
     privacyStatus: 'private' | 'unlisted' | 'public';
     publishAt?: string;
+    postFirstComment?: boolean;
+    firstCommentText?: string;
   };
 
   if (!outputUrl || !title?.trim()) {
@@ -2708,6 +4266,28 @@ app.post('/api/youtube/publish', async (req, res) => {
         privacyStatus === 'public' || privacyStatus === 'unlisted' ? privacyStatus : 'private',
       publishAt: publishAt || undefined,
     });
+
+    if (postFirstComment && firstCommentText?.trim()) {
+      record.firstCommentText = firstCommentText.trim();
+      if (record.privacyStatus === 'private') {
+        record.firstCommentPosted = false;
+        record.firstCommentError =
+          'کامنت خودکار پس از عمومی یا غیرفهرست شدن ویدیو قابل ثبت است (متن کپی آماده است).';
+      } else {
+        const commentRes = await postFirstYouTubeComment({
+          accessToken: token,
+          videoId: record.videoId,
+          commentText: firstCommentText.trim(),
+        });
+        if (commentRes.ok === true) {
+          record.firstCommentPosted = true;
+          record.firstCommentId = commentRes.commentId;
+        } else {
+          record.firstCommentPosted = false;
+          record.firstCommentError = commentRes.error;
+        }
+      }
+    }
 
     if (jobId) {
       updateDb((db) => {
@@ -2841,21 +4421,22 @@ async function runFullSystemDiagnostics(): Promise<SystemDiagnosticReport> {
   const db = readDb();
 
   // 1. FFmpeg binary check
-  try {
-    await execFileAsync('ffmpeg', ['-version'], { timeout: 3000 });
+  // 1. Real ffmpeg / ffprobe check
+  const tools = await probeServerMediaTools({ bypassCache: true });
+  if (tools.ffmpegReady && tools.ffprobeReady) {
     checks.push({
       id: 'ffmpeg',
       label: 'موتور تدوین و رندر FFmpeg',
       status: 'ok',
-      detail: 'FFmpeg و FFprobe روی سرور فعال و آماده پردازش MP4 هستند.',
+      detail: `${tools.ffmpeg.version || 'ffmpeg ready'} (${tools.ffmpeg.executablePath || 'PATH'}) | ${tools.ffprobe.version || 'ffprobe ready'} (${tools.ffprobe.executablePath || 'PATH'})`,
     });
-  } catch {
+  } else {
     checks.push({
       id: 'ffmpeg',
       label: 'موتور تدوین و رندر FFmpeg',
       status: 'error',
-      detail: 'باینری FFmpeg روی سرور یافت نشد یا پاسخ نداد.',
-      suggestion: 'نیاز به بررسی محیط سرور و نصب ffmpeg است.',
+      detail: `FFmpeg: ${tools.ffmpeg.ready ? 'فعال' : tools.ffmpeg.error} | FFprobe: ${tools.ffprobe.ready ? 'فعال' : tools.ffprobe.error}`,
+      suggestion: tools.ffmpeg.suggestion || tools.ffprobe.suggestion,
     });
   }
 
@@ -2918,15 +4499,14 @@ async function runFullSystemDiagnostics(): Promise<SystemDiagnosticReport> {
     });
   }
 
-  // 5. Server yt-dlp status (informational)
-  const ytDlpReady = await checkYtDlpAvailable();
+  // 5. Server yt-dlp status (direct server downloading intentionally disabled)
   checks.push({
     id: 'ytdlp',
-    label: 'ابزار دانلود مستقیم سرور (yt-dlp)',
-    status: ytDlpReady ? 'ok' : 'warning',
-    detail: ytDlpReady
-      ? 'yt-dlp مستقیماً روی سرور فعال است.'
-      : 'yt-dlp روی کانتینر ابری نصب نیست (طبیعی — جایگزین: تحلیل مستقیم جیمینای، پل Termux گوشی یا YTDLnis).',
+    label: 'مسیر دریافت ویدیو (حافظه Termux)',
+    status: 'ok',
+    detail:
+      'دانلود مستقیم از سرور ابری غیرفعال شده است تا خطای ربات/کپچا رخ ندهد؛ دریافت و برش منحصراً از طریق Termux انجام می‌شود.',
+    suggestion: tools.ytDlpAvailable ? undefined : 'فایل اپیزود را از تب «فایل‌های Termux» انتخاب کنید.',
   });
 
   const activeJobsCount = Object.values(db.jobs).filter(
@@ -3042,11 +4622,11 @@ app.post('/api/chat', async (req, res) => {
     });
     res.json(result);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'دستیار جیمینای در دسترس نیست.';
+    const msg = formatGeminiErrorFa(err);
     log.fail({
       detail: msg,
-      cause: 'خطای ارتباط با Interactions API یا تاریخچه مکالمه.',
-      suggestion: 'دوباره پیام خود را ارسال کنید یا از دکمه اسکن سلامت استفاده کنید.',
+      cause: 'خطای ارتباط با Gemini API یا محدودیت موقت مدل/سهمیه.',
+      suggestion: 'از دکمه اسکن سلامت برای بررسی کلید GEMINI_API_KEY و اتصال جیمینای استفاده کنید.',
       httpStatus: 500,
     });
     res.status(500).json({ error: msg });
@@ -3174,11 +4754,92 @@ async function startServer() {
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
         watch: {
           ignored: ['**/.studio-data/**', '**/.playwright-cli/**'],
         },
       },
       appType: 'spa',
+    });
+    // Vite 8 middleware mode still injects /@vite/client into index.html and connects
+    // to ws://localhost:24678 even when hmr/ws are false. Serve a no-WebSocket ESM shim
+    // so CSS injection works identically without console/proxy WebSocket errors.
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+let lastInsertedStyle;
+
+function updateStyle(id, content) {
+  if (linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    const cspNonce = document.querySelector('meta[property=csp-nonce]')?.nonce;
+    if (cspNonce) style.setAttribute('nonce', cspNonce);
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+
+function removeStyle(id) {
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id="' + CSS.escape(id) + '"]').forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+
+function createHotContext() {
+  const noop = () => {};
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    invalidate: noop,
+    decline: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+  };
+}
+
+function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+
+class ErrorOverlay extends HTMLElement {
+  constructor() { super(); }
+}
+
+if (typeof customElements !== 'undefined' && !customElements.get('vite-error-overlay')) {
+  customElements.define('vite-error-overlay', ErrorOverlay);
+}
+
+export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle };
+`.trimStart());
     });
     app.use(vite.middlewares);
   } else {

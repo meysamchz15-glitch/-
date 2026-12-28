@@ -1,0 +1,1404 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const PAIRING_CODE = '__PAIRING_CODE__';
+const STUDIO_ORIGIN = '__STUDIO_ORIGIN__';
+const PORT = 8787;
+
+const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm', '.mov', '.m4v']);
+const MIME_BY_EXT = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+};
+const SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.cache',
+  '.npm',
+  '.config',
+  '.local',
+  '.termux',
+  '.ssh',
+  'Android',
+  '__pycache__',
+]);
+
+function fmtHms(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? [h, m, r].map((v) => String(v).padStart(2, '0')).join(':')
+    : [m, r].map((v) => String(v).padStart(2, '0')).join(':');
+}
+
+function isValidYt(ytUrl) {
+  return /^https:\/\/(www\.|m\.)?(youtube\.com|youtu\.be)\//i.test(ytUrl);
+}
+
+function extractYtId(ytUrl) {
+  try {
+    const u = new URL(ytUrl);
+    if (u.hostname.includes('youtu.be')) {
+      const seg = u.pathname.replace(/^\/+/, '').split('/')[0];
+      return seg && /^[a-zA-Z0-9_-]{6,20}$/.test(seg) ? seg : null;
+    }
+    const v = u.searchParams.get('v');
+    if (v && /^[a-zA-Z0-9_-]{6,20}$/.test(v)) return v;
+    const m = u.pathname.match(/\/(shorts|live|embed)\/([a-zA-Z0-9_-]{6,20})/);
+    if (m) return m[2];
+  } catch {}
+  return null;
+}
+
+const YTDLP_720P_FORMAT =
+  'bv*[height<=720][filesize<1500M][ext=mp4]+ba[ext=m4a]/bv*[height<=720][filesize_approx<1500M][ext=mp4]+ba[ext=m4a]/bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/best[height<=720]';
+
+const activeDownloads = new Map();
+
+function pruneOldDownloads() {
+  if (activeDownloads.size <= 20) return;
+  const keys = Array.from(activeDownloads.keys());
+  for (let i = 0; i < keys.length - 20; i += 1) {
+    activeDownloads.delete(keys[i]);
+  }
+}
+
+function findExistingDownloadedMp4(outDir, videoId) {
+  if (!videoId || !fs.existsSync(outDir)) return null;
+  try {
+    const entries = fs.readdirSync(outDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (!ent.name.toLowerCase().endsWith('.mp4')) continue;
+      if (!ent.name.includes('[' + videoId + ']')) continue;
+      const full = path.join(outDir, ent.name);
+      const st = fs.statSync(full);
+      if (st.size >= 5 * 1024 * 1024) {
+        return { path: full, name: ent.name, sizeBytes: st.size };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function cleanupStaleDownloadParts(outDir, videoId) {
+  if (!videoId || !fs.existsSync(outDir)) return;
+  try {
+    const entries = fs.readdirSync(outDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      if (!ent.name.includes(videoId)) continue;
+      if (ent.name.endsWith('.part') || ent.name.endsWith('.ytdl')) {
+        fs.rmSync(path.join(outDir, ent.name), { force: true });
+      }
+    }
+  } catch {}
+}
+
+function applyYtDlpLineToJob(job, rawLine) {
+  const line = String(rawLine || '').trim();
+  if (!line) return;
+  job.updatedAt = new Date().toISOString();
+
+  const mergerMatch = line.match(/^\[Merger\]\s+Merging formats into\s+"(.+)"/i);
+  if (mergerMatch) {
+    job.status = 'merging';
+    job.percent = 99;
+    job.etaText = 'در حال ادغام';
+    job.stageLabel = 'در حال ادغام تصویر و صدا به MP4...';
+    job.filePath = mergerMatch[1].trim();
+    job.fileName = path.basename(job.filePath);
+    return;
+  }
+
+  const destMatch = line.match(/^\[download\]\s+Destination:\s+(.+)$/i);
+  if (destMatch) {
+    const dest = destMatch[1].trim();
+    job.status = 'downloading';
+    if (!job.filePath || dest.toLowerCase().endsWith('.mp4')) {
+      job.filePath = dest;
+      job.fileName = path.basename(dest);
+    }
+    if (dest.toLowerCase().endsWith('.m4a')) {
+      job.stageLabel = 'در حال دانلود صدای اپیزود (M4A)...';
+    } else {
+      job.stageLabel = 'در حال دانلود تصویر ۷۲۰p اپیزود...';
+    }
+    return;
+  }
+
+  const progMatch = line.match(
+    /\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*([^\s]+)(?:\s+at\s+([^\s]+))?(?:\s+ETA\s+([^\s]+))?/i
+  );
+  if (progMatch) {
+    const pct = Number.parseFloat(progMatch[1]);
+    job.status = 'downloading';
+    if (Number.isFinite(pct)) {
+      job.percent = Math.max(0, Math.min(99.5, pct));
+    }
+    job.totalSizeText = progMatch[2];
+    if (progMatch[3] && progMatch[3] !== 'Unknown') job.speedText = progMatch[3];
+    if (progMatch[4] && progMatch[4] !== 'Unknown') job.etaText = progMatch[4];
+    job.stageLabel = 'در حال دانلود ۷۲۰p از یوتیوب...';
+    return;
+  }
+
+  const summaryMatch = line.match(
+    /\[download\]\s+100%\s+of\s+([^\s]+)\s+in\s+[^\s]+(?:\s+at\s+([^\s]+))?/i
+  );
+  if (summaryMatch) {
+    job.totalSizeText = summaryMatch[1];
+    if (summaryMatch[2]) job.speedText = summaryMatch[2];
+    job.etaText = '00:00';
+    return;
+  }
+
+  if (/^ERROR:/i.test(line)) {
+    job.lastErrorLine = line.replace(/^ERROR:\s*/i, '').trim();
+  }
+}
+
+function getPairingToken(req, reqUrl) {
+  const headerVal = req.headers['x-pairing-code'];
+  if (typeof headerVal === 'string' && headerVal.trim()) return headerVal.trim();
+  const queryVal = reqUrl.searchParams.get('code');
+  if (typeof queryVal === 'string' && queryVal.trim()) return queryVal.trim();
+  return '';
+}
+
+function isAuthorized(req, reqUrl) {
+  return getPairingToken(req, reqUrl) === PAIRING_CODE;
+}
+
+function setCorsHeaders(req, res) {
+  const origin = req.headers.origin;
+  res.setHeader('Access-Control-Allow-Origin', origin ? String(origin) : '*');
+  if (origin) res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-pairing-code, Range');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Content-Length, Content-Type, Content-Range, Accept-Ranges'
+  );
+  res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  res.setHeader('Access-Control-Max-Age', '86400');
+}
+
+function getCookieArgs() {
+  const home = process.env.HOME || '/data/data/com.termux/files/home';
+  const candidates = [
+    '/sdcard/Download/cookies.txt',
+    path.join(home, 'storage', 'shared', 'Download', 'cookies.txt'),
+    path.join(home, 'soheil-bridge', 'cookies.txt'),
+    path.join(home, 'cookies.txt'),
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c) && fs.statSync(c).size > 20) {
+        return ['--cookies', c];
+      }
+    } catch {}
+  }
+  return [];
+}
+
+function formatYtDlpErrFa(err) {
+  const msg = String(err?.stderr || err?.message || err || '');
+  if (/sign in to confirm you.?re not a bot|cookies/i.test(msg)) {
+    return 'یوتیوب درخواست تایید ربات (کپچا) می‌دهد و دانلود بدون کوکی معتبر را مسدود کرده است. مطمئن شوید فایل cookies.txt معتبر در /sdcard/Download/cookies.txt یا ~/soheil-bridge/cookies.txt قرار دارد و با دستور yt-dlp --cookies /sdcard/Download/cookies.txt --get-title "https://youtube.com" تست شده است.';
+  }
+  if (/requested format is not available/i.test(msg)) {
+    return 'فرمت ۷۲۰p روی این کلاینت در دسترس نبود. مطمئن شوید اسکریپت جدید Termux و آخرین نسخه yt-dlp نصب است.';
+  }
+  return msg || 'yt-dlp failed';
+}
+
+function resolvePhoneStorageDirs(home) {
+  const sharedCandidates = [
+    path.join(home, 'storage', 'shared', 'Download'),
+    path.join(home, 'storage', 'downloads'),
+    '/sdcard/Download',
+    '/storage/emulated/0/Download',
+  ];
+  for (const dlRoot of sharedCandidates) {
+    try {
+      if (fs.existsSync(dlRoot)) {
+        const mainDir = path.join(dlRoot, 'SoheilShorts');
+        const clipsDir = path.join(mainDir, 'Clips');
+        fs.mkdirSync(clipsDir, { recursive: true });
+        fs.accessSync(clipsDir, fs.constants.W_OK);
+        return {
+          outDir: mainDir,
+          clipsDir,
+          storageMode: 'phone_download',
+          displayLabel: 'Download/SoheilShorts (حافظه گوشی)',
+        };
+      }
+    } catch {}
+  }
+  const fallbackOut = path.join(home, 'outputs');
+  const fallbackClips = path.join(fallbackOut, 'clips');
+  try {
+    fs.mkdirSync(fallbackClips, { recursive: true });
+  } catch {}
+  return {
+    outDir: fallbackOut,
+    clipsDir: fallbackClips,
+    storageMode: 'termux_home',
+    displayLabel: '~/outputs (حافظه داخلی Termux)',
+  };
+}
+
+function labelForFolder(fullPath, home) {
+  const normalized = fullPath.replace(/\\/g, '/');
+  const relHome = normalized.startsWith(home + '/') ? normalized.slice(home.length + 1) : '';
+  if (normalized.includes('/SoheilShorts/Clips/')) return 'حافظه گوشی (SoheilShorts/Clips)';
+  if (normalized.includes('/SoheilShorts/')) return 'حافظه گوشی (Download/SoheilShorts)';
+  if (relHome.startsWith('outputs/')) return 'Termux outputs';
+  if (relHome.startsWith('soheil-bridge/outputs/')) return 'soheil-bridge/outputs';
+  if (relHome.startsWith('ClipperViral/outputs/')) return 'ClipperViral/outputs';
+  if (relHome.startsWith('storage/shared/Download/outputs/')) return 'Download/outputs';
+  if (relHome.startsWith('storage/downloads/outputs/')) return 'Download/outputs';
+  if (normalized.includes('/Download/outputs/')) return 'Download/outputs';
+  if (normalized.includes('/Download/')) return 'Download (گوشی)';
+  if (normalized.includes('/Movies/')) return 'Movies';
+  if (relHome && !relHome.includes('/')) return 'Termux Home (~)';
+  return path.basename(path.dirname(fullPath)) || 'Termux';
+}
+
+function scanVideoFiles(home) {
+  const storageInfo = resolvePhoneStorageDirs(home);
+  const roots = [
+    storageInfo.outDir,
+    storageInfo.clipsDir,
+    path.join(home, 'storage', 'shared', 'Download', 'SoheilShorts'),
+    path.join(home, 'storage', 'shared', 'Download', 'SoheilShorts', 'Clips'),
+    '/sdcard/Download/SoheilShorts',
+    '/sdcard/Download/SoheilShorts/Clips',
+    path.join(home, 'outputs'),
+    path.join(home, 'soheil-bridge', 'outputs'),
+    path.join(home, 'ClipperViral', 'outputs'),
+    path.join(home, 'downloads'),
+    path.join(home, 'Download'),
+    path.join(home, 'Downloads'),
+    path.join(home, 'storage', 'shared', 'Download', 'outputs'),
+    path.join(home, 'storage', 'shared', 'Download', 'ClipperViral', 'outputs'),
+    path.join(home, 'storage', 'downloads', 'outputs'),
+    path.join(home, 'storage', 'shared', 'Download'),
+    path.join(home, 'storage', 'shared', 'Movies'),
+    '/sdcard/Download/outputs',
+    '/sdcard/Download/ClipperViral/outputs',
+    '/sdcard/Download',
+    '/sdcard/Movies',
+    home,
+  ];
+  const files = [];
+  const seenReal = new Set();
+
+  const walk = (dir, depth) => {
+    if (depth < 0) return;
+    let entries = [];
+    try {
+      if (!fs.existsSync(dir)) return;
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      const fullPath = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (depth === 0) continue;
+        if (SKIP_DIRS.has(ent.name)) continue;
+        if (dir === home && ent.name === 'storage') continue;
+        walk(fullPath, depth - 1);
+        continue;
+      }
+      if (!ent.isFile() && !ent.isSymbolicLink()) continue;
+      const ext = path.extname(ent.name).toLowerCase();
+      if (!VIDEO_EXTS.has(ext)) continue;
+      try {
+        const real = fs.realpathSync(fullPath);
+        if (seenReal.has(real)) continue;
+        seenReal.add(real);
+        const stat = fs.statSync(real);
+        if (stat.size >= 512 * 1024) {
+          const isOutputs = /\/outputs\//i.test(fullPath) || /\/outputs\//i.test(real);
+          files.push({
+            name: ent.name,
+            path: real,
+            folderLabel: labelForFolder(fullPath, home),
+            sizeBytes: stat.size,
+            sizeMb: Math.round((stat.size / (1024 * 1024)) * 10) / 10,
+            mtime: Math.round(stat.mtimeMs),
+            isEpisode:
+              isOutputs ||
+              /ep\s*\d+/i.test(ent.name) ||
+              stat.size > 15 * 1024 * 1024,
+          });
+        }
+      } catch {}
+    }
+  };
+
+  for (const r of roots) {
+    walk(r, r === home ? 1 : 2);
+  }
+  files.sort((a, b) => {
+    const aOut = a.folderLabel.toLowerCase().includes('outputs') ? 1 : 0;
+    const bOut = b.folderLabel.toLowerCase().includes('outputs') ? 1 : 0;
+    if (aOut !== bOut) return bOut - aOut;
+    return b.mtime - a.mtime;
+  });
+  return files;
+}
+
+const server = http.createServer(async (req, res) => {
+  setCorsHeaders(req, res);
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+  const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+
+  if (reqUrl.pathname === '/health') {
+    const home = process.env.HOME || '/data/data/com.termux/files/home';
+    const hasCookies = getCookieArgs().length > 0;
+    const storageInfo = resolvePhoneStorageDirs(home);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        version: 6,
+        cors: true,
+        home,
+        hasCookies,
+        storageMode: storageInfo.storageMode,
+        outDir: storageInfo.outDir,
+        clipsDir: storageInfo.clipsDir,
+        storageDisplay: storageInfo.displayLabel,
+        capabilities: [
+          'files',
+          'termux-file',
+          'termux-probe',
+          'termux-audio',
+          'termux-smart-pack',
+          'termux-analysis-video',
+          'termux-slice',
+          'light-hunt-audio',
+          'download-episode',
+          'download-status',
+          'clip',
+          'audio',
+          'info',
+        ],
+      })
+    );
+    return;
+  }
+
+  if (reqUrl.pathname === '/files') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'کد جفت‌سازی Termux مطابقت ندارد. اسکریپت جدید را در Termux اجرا کنید.' }));
+      return;
+    }
+    const home = process.env.HOME || '/data/data/com.termux/files/home';
+    const storageInfo = resolvePhoneStorageDirs(home);
+    const files = scanVideoFiles(home);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        count: files.length,
+        storageMode: storageInfo.storageMode,
+        outDir: storageInfo.outDir,
+        clipsDir: storageInfo.clipsDir,
+        storageDisplay: storageInfo.displayLabel,
+        files,
+      })
+    );
+    return;
+  }
+
+function resolveAllowedTermuxFile(rawPath) {
+  if (!rawPath || !path.isAbsolute(rawPath)) return null;
+  let realPath;
+  try {
+    realPath = fs.realpathSync(rawPath);
+  } catch {
+    return null;
+  }
+  const home = process.env.HOME || '/data/data/com.termux/files/home';
+  const allowedRoots = [home, '/sdcard', '/storage'];
+  try {
+    allowedRoots.push(fs.realpathSync(home));
+  } catch {}
+  const ok = allowedRoots.some((root) => {
+    const cleanRoot = String(root || '').replace(/\/+$/, '');
+    return cleanRoot && (realPath === cleanRoot || realPath.startsWith(cleanRoot + path.sep));
+  });
+  return ok ? realPath : null;
+}
+
+  if (reqUrl.pathname === '/termux-probe') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const filePath = resolveAllowedTermuxFile(reqUrl.searchParams.get('path') || '');
+    if (!filePath) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'File not found or outside allowed Termux storage' }));
+      return;
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        'ffprobe',
+        ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+        { timeout: 15000, maxBuffer: 4 * 1024 * 1024 }
+      );
+      const parsed = JSON.parse(stdout);
+      const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+      const vStream = streams.find((s) => s.codec_type === 'video');
+      const aStream = streams.find((s) => s.codec_type === 'audio');
+      const durationSec = Math.max(0, Number(parsed.format?.duration || vStream?.duration || 0));
+      let fps = 30;
+      if (vStream?.r_frame_rate && String(vStream.r_frame_rate).includes('/')) {
+        const [num, den] = String(vStream.r_frame_rate).split('/').map(Number);
+        if (num > 0 && den > 0) fps = Math.round((num / den) * 100) / 100;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          durationSec,
+          width: Number(vStream?.width || 1280),
+          height: Number(vStream?.height || 720),
+          fps,
+          hasAudio: Boolean(aStream),
+        })
+      );
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'ffprobe failed' }));
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/termux-file') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const filePath = resolveAllowedTermuxFile(reqUrl.searchParams.get('path') || '');
+    if (!filePath) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'File not found or outside allowed Termux storage' }));
+      return;
+    }
+    const stat = fs.statSync(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    const contentType = MIME_BY_EXT[ext] || 'video/mp4';
+    const range = req.headers.range;
+    if (range) {
+      const parts = String(range).replace(/bytes=/, '').split('-');
+      const start = parseInt(parts[0], 10);
+      const rawEnd = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+      const end = Number.isNaN(rawEnd) ? stat.size - 1 : Math.min(rawEnd, stat.size - 1);
+      if (Number.isNaN(start) || start < 0 || start >= stat.size || end < start) {
+        res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return;
+      }
+      const chunksize = end - start + 1;
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': chunksize,
+        'Content-Type': contentType,
+      });
+      const stream = fs.createReadStream(filePath, { start, end });
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+    } else {
+      res.writeHead(200, {
+        'Content-Length': stat.size,
+        'Content-Type': contentType,
+        'Accept-Ranges': 'bytes',
+      });
+      const stream = fs.createReadStream(filePath);
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/termux-audio') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const filePath = resolveAllowedTermuxFile(reqUrl.searchParams.get('path') || '');
+    if (!filePath) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'فایل مورد نظر در حافظه مجاز Termux پیدا نشد.' }));
+      return;
+    }
+    const tmpDir = path.join(process.env.HOME || '/tmp', 'soheil-bridge');
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpMp3 = path.join(tmpDir, 'local_audio_' + Date.now() + '.mp3');
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', filePath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', '32k', tmpMp3],
+        { timeout: 150000 }
+      );
+      const stat = fs.existsSync(tmpMp3) ? fs.statSync(tmpMp3) : null;
+      if (!stat || stat.size < 2048) {
+        fs.rmSync(tmpMp3, { force: true });
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'فایل صوتی استخراج‌شده از ویدیو خالی بود (آیا فایل صدا دارد؟).' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': String(stat.size) });
+      const stream = fs.createReadStream(tmpMp3);
+      const cleanup = () => fs.rmSync(tmpMp3, { force: true });
+      stream.on('close', cleanup);
+      res.on('close', () => {
+        stream.destroy();
+        cleanup();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      fs.rmSync(tmpMp3, { force: true });
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'ffmpeg audio extraction failed' }));
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/termux-smart-pack') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const filePath = resolveAllowedTermuxFile(reqUrl.searchParams.get('path') || '');
+    if (!filePath) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'فایل در حافظه مجاز گوشی یا Termux پیدا نشد.' }));
+      return;
+    }
+    const tmpDir = path.join(process.env.HOME || '/tmp', 'soheil-bridge', 'pack_' + Date.now());
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpMp3 = path.join(tmpDir, 'audio.mp3');
+    try {
+      let durationSec = 0;
+      let width = 1280;
+      let height = 720;
+      let fps = 30;
+      try {
+        const { stdout } = await execFileAsync(
+          'ffprobe',
+          ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+          { timeout: 15000, maxBuffer: 4 * 1024 * 1024 }
+        );
+        const parsed = JSON.parse(stdout);
+        const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+        const vStream = streams.find((s) => s.codec_type === 'video');
+        durationSec = Math.max(0, Number(parsed.format?.duration || vStream?.duration || 0));
+        if (vStream?.width) width = Number(vStream.width);
+        if (vStream?.height) height = Number(vStream.height);
+        if (vStream?.r_frame_rate && String(vStream.r_frame_rate).includes('/')) {
+          const [num, den] = String(vStream.r_frame_rate).split('/').map(Number);
+          if (num > 0 && den > 0) fps = Math.round((num / den) * 100) / 100;
+        }
+      } catch {}
+
+      // Step 1: Fast audio-only extraction (zero video decoding -> finishes in ~2-5s even for 1hr video!)
+      const bitrate = durationSec > 2400 ? '16k' : '24k';
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', filePath, '-vn', '-ac', '1', '-ar', '16000', '-b:a', bitrate, tmpMp3],
+        { timeout: 150000 }
+      );
+      const aStat = fs.existsSync(tmpMp3) ? fs.statSync(tmpMp3) : null;
+      if (!aStat || aStat.size < 1024) {
+        throw new Error('استخراج صوت از فایل ناموفق بود (آیا فایل ترک صوتی دارد؟).');
+      }
+
+      // Step 2: Fast keyframe JPEG extraction using pre-input seek (-ss BEFORE -i decodes only 1 frame!)
+      const safeDur = durationSec > 4 ? durationSec : 60;
+      const frameCount = Math.min(8, Math.max(3, Math.floor(safeDur / 12) + 3));
+      const startPad = Math.min(2, safeDur * 0.05);
+      const endPad = Math.max(startPad + 1, safeDur - Math.min(2, safeDur * 0.05));
+      const span = Math.max(1, endPad - startPad);
+      const timestamps = [];
+      for (let i = 0; i < frameCount; i += 1) {
+        const ratio = frameCount === 1 ? 0.5 : i / (frameCount - 1);
+        timestamps.push(Math.round((startPad + ratio * span) * 10) / 10);
+      }
+
+      const keyframes = [];
+      for (let idx = 0; idx < timestamps.length; idx += 1) {
+        const ts = timestamps[idx];
+        const frameOut = path.join(tmpDir, 'kf_' + idx + '.jpg');
+        try {
+          await execFileAsync(
+            'ffmpeg',
+            ['-y', '-ss', String(ts), '-i', filePath, '-frames:v', '1', '-vf', 'scale=480:-2', '-q:v', '7', frameOut],
+            { timeout: 12000 }
+          );
+          if (fs.existsSync(frameOut)) {
+            const buf = fs.readFileSync(frameOut);
+            if (buf.length > 500) {
+              keyframes.push({
+                timeSec: ts,
+                mimeType: 'image/jpeg',
+                dataBase64: buf.toString('base64'),
+              });
+            }
+          }
+        } catch {}
+      }
+
+      const audioBase64 = fs.readFileSync(tmpMp3).toString('base64');
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          durationSec,
+          width,
+          height,
+          fps,
+          audioMimeType: 'audio/mpeg',
+          audioBase64,
+          keyframes,
+        })
+      );
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'termux-smart-pack failed' }));
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {}
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/termux-analysis-video') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const filePath = resolveAllowedTermuxFile(reqUrl.searchParams.get('path') || '');
+    if (!filePath) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'فایل ویدیویی در حافظه مجاز Termux پیدا نشد.' }));
+      return;
+    }
+    const sourceStat = fs.statSync(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    // If file is compact (<= 40 MB MP4), stream directly without transcoding
+    if (sourceStat.size <= 40 * 1024 * 1024 && (ext === '.mp4' || ext === '.m4v')) {
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(sourceStat.size) });
+      const stream = fs.createReadStream(filePath);
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return;
+    }
+    const tmpDir = path.join(process.env.HOME || '/tmp', 'soheil-bridge');
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const tmpMp4 = path.join(tmpDir, 'analysis_video_' + Date.now() + '.mp4');
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-discard', 'nokey',
+          '-i', filePath,
+          '-vf', "fps=0.5,scale='trunc(min(480,iw)/2)*2':-2",
+          '-c:v', 'libx264',
+          '-preset', 'ultrafast',
+          '-crf', '32',
+          '-pix_fmt', 'yuv420p',
+          '-c:a', 'aac',
+          '-ac', '1',
+          '-ar', '16000',
+          '-b:a', '24k',
+          '-movflags', '+faststart',
+          tmpMp4,
+        ],
+        { timeout: 180000, maxBuffer: 8 * 1024 * 1024 }
+      );
+      const stat = fs.existsSync(tmpMp4) ? fs.statSync(tmpMp4) : null;
+      if (!stat || stat.size < 4096) {
+        fs.rmSync(tmpMp4, { force: true });
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'فایل ویدیویی تحلیلی ساخته‌شده توسط FFmpeg خالی یا ناقص بود.' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(stat.size) });
+      const stream = fs.createReadStream(tmpMp4);
+      const cleanup = () => fs.rmSync(tmpMp4, { force: true });
+      stream.on('close', cleanup);
+      res.on('close', () => {
+        stream.destroy();
+        cleanup();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      fs.rmSync(tmpMp4, { force: true });
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'ffmpeg analysis-video preparation failed' }));
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/termux-slice') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    let filePath = reqUrl.searchParams.get('path') || '';
+    let startSec = Number(reqUrl.searchParams.get('start') || 0);
+    let endSec = Number(reqUrl.searchParams.get('end') || 40);
+    const saveToPhone = reqUrl.searchParams.get('save') === '1';
+    const modeParam = reqUrl.searchParams.get('mode') || '';
+    const requestedFileName = reqUrl.searchParams.get('filename') || '';
+    if (req.method === 'POST') {
+      const bodyText = await new Promise((resolveBody, rejectBody) => {
+        let buf = '';
+        let total = 0;
+        req.on('data', (c) => {
+          total += c.length;
+          if (total > 64 * 1024) {
+            req.destroy();
+            rejectBody(new Error('Request body too large'));
+            return;
+          }
+          buf += c;
+        });
+        req.on('end', () => resolveBody(buf));
+        req.on('error', rejectBody);
+      }).catch(() => null);
+      if (bodyText === null) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'حجم بدنه درخواست بیش از حد مجاز است.' }));
+        return;
+      }
+      try {
+        const json = JSON.parse(bodyText);
+        if (json.path) filePath = json.path;
+        if (typeof json.start === 'number') startSec = json.start;
+        if (typeof json.end === 'number') endSec = json.end;
+      } catch {}
+    }
+    const safeFilePath = resolveAllowedTermuxFile(filePath);
+    if (!safeFilePath) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'فایل مورد نظر در حافظه مجاز Termux پیدا نشد.' }));
+      return;
+    }
+    filePath = safeFilePath;
+    const cleanStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+    const cleanEnd = Math.max(cleanStart + 2, Number.isFinite(endSec) ? endSec : cleanStart + 30);
+    const duration = cleanEnd - cleanStart;
+
+    const home = process.env.HOME || '/data/data/com.termux/files/home';
+    const storageInfo = resolvePhoneStorageDirs(home);
+    const tmpDir = path.join(home, 'soheil-bridge');
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const safeOutName = requestedFileName
+      ? path.basename(requestedFileName).replace(/[^a-zA-Z0-9._\u0600-\u06FF-]+/g, '_')
+      : 'clip_' + Math.floor(cleanStart) + 's-' + Math.ceil(cleanEnd) + 's_' + Date.now() + '.mp4';
+    const finalOut = saveToPhone
+      ? path.join(storageInfo.clipsDir, safeOutName.endsWith('.mp4') ? safeOutName : safeOutName + '.mp4')
+      : path.join(tmpDir, 'slice_' + Date.now() + '.mp4');
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss', String(cleanStart),
+          '-i', filePath,
+          '-t', String(duration),
+          '-c:v', 'libx264',
+          '-preset', 'ultrafast',
+          '-crf', '22',
+          '-pix_fmt', 'yuv420p',
+          '-c:a', 'aac',
+          '-b:a', '128k',
+          '-movflags', '+faststart',
+          finalOut,
+        ],
+        { timeout: 120000 }
+      );
+      const stat = fs.existsSync(finalOut) ? fs.statSync(finalOut) : null;
+      if (!stat || stat.size < 4096) {
+        fs.rmSync(finalOut, { force: true });
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'FFmpeg خروجی خالی یا ناقص ساخت (بازه زمانی را بررسی کنید).' }));
+        return;
+      }
+      if (modeParam === 'save_only') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            filePath: finalOut,
+            fileName: path.basename(finalOut),
+            sizeMb: Math.round((stat.size / (1024 * 1024)) * 10) / 10,
+            storageDir: storageInfo.clipsDir,
+          })
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(stat.size) });
+      const stream = fs.createReadStream(finalOut);
+      const cleanup = () => {
+        if (!saveToPhone) fs.rmSync(finalOut, { force: true });
+      };
+      stream.on('close', cleanup);
+      res.on('close', () => {
+        stream.destroy();
+        cleanup();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      fs.rmSync(finalOut, { force: true });
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'FFmpeg local slice failed' }));
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/download-episode') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const ytUrl = reqUrl.searchParams.get('url') || '';
+    if (!isValidYt(ytUrl)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid YouTube URL' }));
+      return;
+    }
+    const home = process.env.HOME || '/data/data/com.termux/files/home';
+    const storageInfo = resolvePhoneStorageDirs(home);
+    const outDir = storageInfo.outDir;
+    try {
+      fs.mkdirSync(outDir, { recursive: true });
+    } catch {}
+    const videoId = extractYtId(ytUrl);
+    const downloadId = 'dl-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
+    const nowIso = new Date().toISOString();
+
+    const existing =
+      findExistingDownloadedMp4(outDir, videoId) ||
+      findExistingDownloadedMp4(path.join(home, 'outputs'), videoId);
+    if (existing) {
+      const doneJob = {
+        downloadId,
+        youtubeUrl: ytUrl,
+        videoId,
+        status: 'completed',
+        percent: 100,
+        totalSizeText: (existing.sizeBytes / (1024 * 1024)).toFixed(1) + ' MB',
+        etaText: '00:00',
+        stageLabel: 'اپیزود از قبل در ' + storageInfo.displayLabel + ' آماده است',
+        filePath: existing.path,
+        fileName: existing.name,
+        startedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      activeDownloads.set(downloadId, doneJob);
+      pruneOldDownloads();
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          downloadId,
+          job: doneJob,
+          existingFile: { path: existing.path, name: existing.name },
+          message: 'فایل این اپیزود از قبل در ' + storageInfo.displayLabel + ' آماده است!',
+          outDir,
+          hasCookies: getCookieArgs().length > 0,
+        })
+      );
+      return;
+    }
+
+    cleanupStaleDownloadParts(outDir, videoId);
+    const logPath = path.join(home, 'soheil-bridge', 'download.log');
+    try {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    } catch {}
+
+    const job = {
+      downloadId,
+      youtubeUrl: ytUrl,
+      videoId,
+      status: 'starting',
+      percent: 0,
+      stageLabel: 'در حال اتصال به یوتیوب و انتخاب کیفیت ۷۲۰p...',
+      startedAt: nowIso,
+      updatedAt: nowIso,
+      lastErrorLine: '',
+    };
+    activeDownloads.set(downloadId, job);
+    pruneOldDownloads();
+
+    const runYtDlpAttempt = (useRemoteEjs) => {
+      const args = [
+        ...getCookieArgs(),
+        '--newline',
+        '--no-part',
+        '--no-playlist',
+        '--js-runtimes', 'node',
+        '--socket-timeout', '30',
+        ...(useRemoteEjs ? ['--remote-components', 'ejs:github'] : []),
+        '-f', YTDLP_720P_FORMAT,
+        '--merge-output-format', 'mp4',
+        '-o', path.join(outDir, '%(title).90B [%(id)s].%(ext)s'),
+        ytUrl,
+      ];
+      let outStream = null;
+      try {
+        outStream = fs.createWriteStream(logPath, { flags: 'a' });
+        outStream.write('\n=== [' + new Date().toISOString() + '] ' + downloadId + ' ===\n');
+      } catch {}
+
+      const child = spawn('yt-dlp', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      let lineBuf = '';
+      const handleChunk = (chunk) => {
+        const text = String(chunk || '');
+        if (outStream) {
+          try { outStream.write(text); } catch {}
+        }
+        lineBuf += text;
+        const parts = lineBuf.split(/[\r\n]+/);
+        lineBuf = parts.pop() || '';
+        for (const p of parts) {
+          applyYtDlpLineToJob(job, p);
+        }
+      };
+      child.stdout.on('data', handleChunk);
+      child.stderr.on('data', handleChunk);
+
+      child.on('close', (code) => {
+        if (lineBuf.trim()) applyYtDlpLineToJob(job, lineBuf);
+        if (outStream) {
+          try { outStream.end(); } catch {}
+        }
+        if (code === 0) {
+          const found = findExistingDownloadedMp4(outDir, videoId);
+          const finalPath =
+            (job.filePath && fs.existsSync(job.filePath) ? job.filePath : null) ||
+            (found ? found.path : null);
+          if (finalPath && fs.existsSync(finalPath)) {
+            const st = fs.statSync(finalPath);
+            job.status = 'completed';
+            job.percent = 100;
+            job.filePath = finalPath;
+            job.fileName = path.basename(finalPath);
+            job.totalSizeText = (st.size / (1024 * 1024)).toFixed(1) + ' MB';
+            job.etaText = '00:00';
+            job.stageLabel = 'دانلود کامل شد و آماده تحلیل است!';
+            job.updatedAt = new Date().toISOString();
+            cleanupStaleDownloadParts(outDir, videoId);
+            return;
+          }
+        }
+        const errText = job.lastErrorLine || ('yt-dlp exited with code ' + code);
+        if (!useRemoteEjs && !/sign in to confirm you.?re not a bot|cookies/i.test(errText)) {
+          job.status = 'starting';
+          job.stageLabel = 'تلاش مجدد با حل‌کننده JS چالش یوتیوب (ejs:github)...';
+          job.lastErrorLine = '';
+          job.updatedAt = new Date().toISOString();
+          runYtDlpAttempt(true);
+          return;
+        }
+        job.status = 'error';
+        job.error = formatYtDlpErrFa(errText);
+        job.stageLabel = 'دانلود ناموفق بود';
+        job.updatedAt = new Date().toISOString();
+      });
+
+      child.on('error', (spawnErr) => {
+        if (outStream) {
+          try { outStream.end(); } catch {}
+        }
+        job.status = 'error';
+        job.error = formatYtDlpErrFa(spawnErr);
+        job.stageLabel = 'خطا در اجرای yt-dlp در Termux';
+        job.updatedAt = new Date().toISOString();
+      });
+    };
+
+    try {
+      runYtDlpAttempt(false);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          downloadId,
+          job,
+          message: 'دانلود ۷۲۰p در Termux آغاز شد! پیشرفت زنده را همینجا دنبال کنید.',
+          outDir,
+          hasCookies: getCookieArgs().length > 0,
+        })
+      );
+    } catch (err) {
+      job.status = 'error';
+      job.error = formatYtDlpErrFa(err);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: job.error }));
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/download-status') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const id = reqUrl.searchParams.get('id') || '';
+    let job = id ? activeDownloads.get(id) : null;
+    if (!job && !id && activeDownloads.size > 0) {
+      const vals = Array.from(activeDownloads.values());
+      job = vals[vals.length - 1];
+    }
+    if (!job) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Download job not found' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ ok: true, job }));
+    return;
+  }
+
+  if (reqUrl.pathname === '/info') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const ytUrl = reqUrl.searchParams.get('url') || '';
+    if (!isValidYt(ytUrl)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid YouTube URL' }));
+      return;
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        'yt-dlp',
+        [
+          ...getCookieArgs(),
+          '--dump-single-json', '--no-warnings', '--skip-download',
+          '--js-runtimes', 'node',
+          '--socket-timeout', '30',
+          ytUrl,
+        ],
+        { timeout: 25000, maxBuffer: 8 * 1024 * 1024 }
+      );
+      const meta = JSON.parse(stdout);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ title: meta.title || '', duration: meta.duration || 0 }));
+    } catch (err) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: formatYtDlpErrFa(err) }));
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/audio' || reqUrl.pathname === '/light-hunt-audio') {
+    const isUltraLight = reqUrl.pathname === '/light-hunt-audio';
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const ytUrl = reqUrl.searchParams.get('url') || '';
+    if (!isValidYt(ytUrl)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid YouTube URL' }));
+      return;
+    }
+    const tmpBase = path.join(process.env.HOME || '/tmp', 'soheil-bridge', 'audio_' + Date.now());
+    const tmpRaw = tmpBase + '.m4a';
+    const tmpMp3 = tmpBase + '.mp3';
+    try {
+      const fetchAudioWithArgs = async (extraArgs) => {
+        await execFileAsync(
+          'yt-dlp',
+          [
+            ...getCookieArgs(),
+            '--no-part', '--no-playlist', '--no-warnings',
+            '--js-runtimes', 'node',
+            ...extraArgs,
+            '--socket-timeout', '30',
+            '-f', isUltraLight ? 'ba[abr<=64]/worstaudio/ba/b' : 'ba[abr<=96]/ba/b',
+            '-o', tmpRaw,
+            ytUrl,
+          ],
+          { timeout: 150000, maxBuffer: 12 * 1024 * 1024 }
+        );
+      };
+      try {
+        await fetchAudioWithArgs([]);
+      } catch (firstErr) {
+        const firstMsg = String(firstErr?.stderr || firstErr?.message || '');
+        if (/sign in to confirm you.?re not a bot|cookies/i.test(firstMsg)) {
+          throw firstErr;
+        }
+        await fetchAudioWithArgs(['--remote-components', 'ejs:github']);
+      }
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', tmpRaw, '-vn', '-ac', '1', '-ar', '16000', '-b:a', isUltraLight ? '20k' : '32k', tmpMp3],
+        { timeout: 90000 }
+      );
+      const stat = fs.existsSync(tmpMp3) ? fs.statSync(tmpMp3) : null;
+      if (!stat || stat.size < 2048) {
+        fs.rmSync(tmpRaw, { force: true });
+        fs.rmSync(tmpMp3, { force: true });
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'yt-dlp/ffmpeg produced an empty audio file (0 bytes)' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Content-Length': String(stat.size) });
+      const stream = fs.createReadStream(tmpMp3);
+      const cleanup = () => {
+        fs.rmSync(tmpRaw, { force: true });
+        fs.rmSync(tmpMp3, { force: true });
+      };
+      stream.on('close', cleanup);
+      res.on('close', () => {
+        stream.destroy();
+        cleanup();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      fs.rmSync(tmpRaw, { force: true });
+      fs.rmSync(tmpMp3, { force: true });
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: formatYtDlpErrFa(err) }));
+    }
+    return;
+  }
+
+  if (reqUrl.pathname === '/clip') {
+    if (!isAuthorized(req, reqUrl)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid pairing code' }));
+      return;
+    }
+    const ytUrl = reqUrl.searchParams.get('url') || '';
+    const startSec = Number(reqUrl.searchParams.get('start') || 0);
+    const endSec = Number(reqUrl.searchParams.get('end') || 40);
+    const saveToPhone = reqUrl.searchParams.get('save') === '1';
+    const modeParam = reqUrl.searchParams.get('mode') || '';
+    const requestedFileName = reqUrl.searchParams.get('filename') || '';
+    if (!isValidYt(ytUrl)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Invalid YouTube URL' }));
+      return;
+    }
+    const home = process.env.HOME || '/data/data/com.termux/files/home';
+    const storageInfo = resolvePhoneStorageDirs(home);
+    const safeOutName = requestedFileName
+      ? path.basename(requestedFileName).replace(/[^a-zA-Z0-9._\u0600-\u06FF-]+/g, '_')
+      : 'clip_' + Math.floor(startSec) + 's-' + Math.ceil(endSec) + 's_' + Date.now() + '.mp4';
+    const tmpOut = saveToPhone
+      ? path.join(storageInfo.clipsDir, safeOutName.endsWith('.mp4') ? safeOutName : safeOutName + '.mp4')
+      : path.join(home, 'soheil-bridge', 'clip_' + Date.now() + '.mp4');
+    const cleanPart = (removeFinal = true) => {
+      if (removeFinal && !saveToPhone) fs.rmSync(tmpOut, { force: true });
+      fs.rmSync(tmpOut + '.part', { force: true });
+    };
+    const runSlice = async (fmt, extraArgs = []) => {
+      fs.rmSync(tmpOut + '.part', { force: true });
+      const section = '*' + fmtHms(startSec) + '-' + fmtHms(Math.max(startSec + 5, endSec));
+      await execFileAsync(
+        'yt-dlp',
+        [
+          ...getCookieArgs(),
+          '--no-part', '--no-playlist', '--no-warnings',
+          '--js-runtimes', 'node',
+          ...extraArgs,
+          '--socket-timeout', '30',
+          '--download-sections', section,
+          '--force-keyframes-at-cuts',
+          '-f', fmt,
+          '--merge-output-format', 'mp4',
+          '-o', tmpOut,
+          ytUrl,
+        ],
+        { timeout: 150000, maxBuffer: 12 * 1024 * 1024 }
+      );
+    };
+    try {
+      try {
+        await runSlice('bv*[height<=720][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/best[height<=720]');
+      } catch (firstErr) {
+        const firstMsg = String(firstErr?.stderr || firstErr?.message || '');
+        if (/sign in to confirm you.?re not a bot|cookies/i.test(firstMsg)) {
+          throw firstErr;
+        }
+        console.log('Primary format failed, retrying with ejs:github + fallback format:', firstMsg);
+        await runSlice('bv*[height<=720]+ba/b[height<=720]/best[height<=720]', ['--remote-components', 'ejs:github']);
+      }
+      const stat = fs.existsSync(tmpOut) ? fs.statSync(tmpOut) : null;
+      if (!stat || stat.size < 4096) {
+        fs.rmSync(tmpOut, { force: true });
+        cleanPart();
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'yt-dlp produced an empty or corrupted clip (< 4KB)' }));
+        return;
+      }
+      try {
+        const { stdout: probeOut } = await execFileAsync(
+          'ffprobe',
+          ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', tmpOut],
+          { timeout: 15000 }
+        );
+        if (!probeOut.includes('video')) {
+          fs.rmSync(tmpOut, { force: true });
+          cleanPart();
+          res.writeHead(422, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Sliced clip has no valid video stream' }));
+          return;
+        }
+      } catch (probeErr) {
+        console.log('ffprobe check warning:', probeErr?.message);
+      }
+      if (modeParam === 'save_only') {
+        cleanPart(false);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            filePath: tmpOut,
+            fileName: path.basename(tmpOut),
+            sizeMb: Math.round((stat.size / (1024 * 1024)) * 10) / 10,
+            storageDir: storageInfo.clipsDir,
+          })
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(stat.size) });
+      const stream = fs.createReadStream(tmpOut);
+      stream.on('close', () => cleanPart());
+      res.on('close', () => {
+        stream.destroy();
+        cleanPart();
+      });
+      stream.pipe(res);
+    } catch (err) {
+      fs.rmSync(tmpOut, { force: true });
+      cleanPart();
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: formatYtDlpErrFa(err) }));
+    }
+    return;
+  }
+
+  res.writeHead(404);
+  res.end();
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log('Termux Bridge v4 listening on 127.0.0.1:' + PORT);
+  console.log('>>> DIRECT PHONE MODE READY (CORS + PNA + Range + Local outputs scanner)');
+  console.log('Starting Cloudflare Tunnel using stable HTTP/2 (TCP 443 for mobile/VPN)...');
+  const cf = spawn('cloudflared', ['tunnel', '--no-autoupdate', '--protocol', 'http2', '--url', 'http://127.0.0.1:' + PORT]);
+  let activeUrl = '';
+  let edgeConnected = false;
+  const copyToClipboard = (url) => {
+    execFile('termux-clipboard-set', [url], { timeout: 3000 }, (err) => {
+      if (!err) {
+        console.log('>>> Copied exact tunnel link to clipboard! Just tap Paste in the app.');
+      }
+    });
+  };
+  const register = async (url) => {
+    try {
+      const r = await fetch(STUDIO_ORIGIN + '/api/bridge/register', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pairingCode: PAIRING_CODE, tunnelUrl: url }),
+      });
+      const ct = String(r.headers.get('content-type') || '').toLowerCase();
+      if (r.status >= 300 && r.status < 400) {
+        console.log('Auto-pair blocked by auth redirect (HTTP ' + r.status + ') — normal on ais-dev preview.');
+        console.log('>>> Paste the TUNNEL LINK manually inside the app modal (Pairing Code: ' + PAIRING_CODE + ').');
+        return;
+      }
+      if (!r.ok || !ct.includes('application/json')) {
+        console.log('Auto-pair returned HTTP ' + r.status + ' (not JSON — normal on ais-dev preview).');
+        console.log('>>> Paste the TUNNEL LINK manually inside the app modal (Pairing Code: ' + PAIRING_CODE + ').');
+        return;
+      }
+      const data = await r.json().catch(() => null);
+      if (data && data.ok === true) {
+        console.log('CONFIRMED: Paired automatically with Studio (Code ' + PAIRING_CODE + ')');
+      } else {
+        console.log('Auto-pair rejected by Studio:', (data && data.error) || 'unknown error');
+        console.log('>>> Copy the updated script from the app if pairing code changed.');
+      }
+    } catch (e) {
+      console.error('Register retry pending:', e?.message);
+    }
+  };
+  const onLog = (chunk) => {
+    const txt = String(chunk);
+    const m = txt.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+    if (m && m[0] !== activeUrl) {
+      activeUrl = m[0];
+      console.log('\n==================================================');
+      console.log('TUNNEL LINK (copy full URL):');
+      console.log(activeUrl);
+      console.log('PAIRING CODE: ' + PAIRING_CODE);
+      console.log('==================================================\n');
+      copyToClipboard(activeUrl);
+      void register(activeUrl);
+    }
+    if (!edgeConnected && /Registered tunnel connection/i.test(txt)) {
+      edgeConnected = true;
+      console.log('>>> CLOUDFLARE EDGE CONNECTED (HTTP/2 ready)! Now tap Connect in the app.');
+    }
+    if (/\bERR\b|failed to connect|Unable to establish connection/i.test(txt)) {
+      console.log('[CF]', txt.trim().slice(0, 220));
+    }
+  };
+  cf.stdout.on('data', onLog);
+  cf.stderr.on('data', onLog);
+  cf.on('close', (code) => {
+    console.log('cloudflared exited with code ' + code + ' — run bash ~/soheil.sh again.');
+  });
+  setInterval(() => {
+    if (activeUrl) void register(activeUrl);
+  }, 240000);
+});

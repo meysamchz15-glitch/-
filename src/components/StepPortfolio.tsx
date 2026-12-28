@@ -10,9 +10,16 @@ import {
   Trash2,
   Trophy,
 } from 'lucide-react';
-import type { ClippedHistoryRecord, PortfolioEntry } from '../shared/types';
+import type {
+  AbVariantLabel,
+  ClippedHistoryRecord,
+  NextTopicRecommendation,
+  PortfolioEntry,
+} from '../shared/types';
 import {
   buildPortfolioMetrics,
+  computeAbVariantStats,
+  computeNextTopicRecommendations,
   computePortfolioAnalytics,
   formatTimecode,
 } from '../utils/clipMath';
@@ -49,6 +56,7 @@ export const StepPortfolio: React.FC<StepPortfolioProps> = ({
   const [views, setViews] = useState('12000');
   const [viewedVsSwipedInput, setViewedVsSwipedInput] = useState('');
   const [avgPercentViewedInput, setAvgPercentViewedInput] = useState('');
+  const [variantLabel, setVariantLabel] = useState<AbVariantLabel | ''>('');
   const [copiedSummary, setCopiedSummary] = useState(false);
 
   const [aiInsights, setAiInsights] = useState<{
@@ -56,6 +64,7 @@ export const StepPortfolio: React.FC<StepPortfolioProps> = ({
     winningPattern: string;
     nextClipFormula: string;
     actionSteps: string[];
+    nextTopics?: NextTopicRecommendation[];
   } | null>(null);
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [insightsError, setInsightsError] = useState<string | null>(null);
@@ -64,6 +73,14 @@ export const StepPortfolio: React.FC<StepPortfolioProps> = ({
 
   const metrics = useMemo(() => buildPortfolioMetrics(portfolio), [portfolio]);
   const analytics = useMemo(() => computePortfolioAnalytics(portfolio), [portfolio]);
+  const abComparison = useMemo(() => computeAbVariantStats(portfolio), [portfolio]);
+  const nextTopicRecs = useMemo(
+    () =>
+      aiInsights?.nextTopics && aiInsights.nextTopics.length > 0
+        ? aiInsights.nextTopics
+        : computeNextTopicRecommendations(portfolio, analytics),
+    [aiInsights, portfolio, analytics]
+  );
 
   const maxBucketViews = useMemo(() => {
     const all = [
@@ -91,12 +108,14 @@ export const StepPortfolio: React.FC<StepPortfolioProps> = ({
       views: Math.max(0, Number(views) || 0),
       viewedVsSwipedPct: vwsVal !== '' ? Math.max(0, Math.min(100, Number(vwsVal) || 0)) : undefined,
       avgPercentViewed: apvVal !== '' ? Math.max(0, Math.min(300, Number(apvVal) || 0)) : undefined,
+      variantLabel: variantLabel || undefined,
     });
     setClipTitle('');
     setEpisodeTitle('');
     setPublishedUrl('');
     setViewedVsSwipedInput('');
     setAvgPercentViewedInput('');
+    setVariantLabel('');
   };
 
   const handleRunAiAnalytics = async () => {
@@ -380,6 +399,91 @@ export const StepPortfolio: React.FC<StepPortfolioProps> = ({
           </div>
         </div>
 
+        {/* A/B Hook Variant Comparison & AI Next-Topic Advisor */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div
+            data-testid="ab-variant-comparison-card"
+            className="rounded-xl border border-amber-500/30 bg-[#0B0D12] p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-extrabold text-amber-300">
+                مقایسه علمی تست A/B قلاب (Flash-Forward مقابل شروع خطی)
+              </div>
+              <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-200">
+                {abComparison.winner === 'A_HOOK'
+                  ? 'برنده: نسخه A'
+                  : abComparison.winner === 'B_ORIGINAL'
+                    ? 'برنده: نسخه B'
+                    : abComparison.winner === 'TIE'
+                      ? 'رقابت نزدیک'
+                      : 'در انتظار داده'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              {[abComparison.variantA, abComparison.variantB].map((bucket) => {
+                const isWin = abComparison.winner === bucket.variant;
+                return (
+                  <div
+                    key={bucket.variant}
+                    className={`rounded-lg border p-3 space-y-1 ${
+                      isWin
+                        ? 'border-emerald-500/50 bg-emerald-500/10'
+                        : 'border-white/[0.08] bg-[#10141D]'
+                    }`}
+                  >
+                    <div className="text-[11px] font-bold text-slate-200">{bucket.label}</div>
+                    <div className="text-base font-black font-mono-num text-amber-300">
+                      {bucket.avgViews.toLocaleString('fa-IR')} ویو
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono-num">
+                      {bucket.count} کلیپ · ماندگاری:{' '}
+                      {bucket.avgRetentionPct != null ? `${bucket.avgRetentionPct}%` : '--'}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-slate-300">
+              {abComparison.summaryFa}
+            </p>
+          </div>
+
+          <div
+            data-testid="next-topic-advisor-card"
+            className="rounded-xl border border-sky-500/30 bg-[#0B0D12] p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-extrabold text-sky-300">
+                پیشنهادگر هوشمند موضوع و فرمت کلیپ بعدی
+              </div>
+              <span className="text-[10px] font-bold text-slate-400">
+                {aiInsights?.nextTopics?.length ? 'به‌روزشده با جیمینای' : 'بر اساس آمار پورتفولیو'}
+              </span>
+            </div>
+            <div className="space-y-2">
+              {nextTopicRecs.slice(0, 3).map((rec, idx) => (
+                <div
+                  key={`${rec.category}-${idx}`}
+                  className="rounded-lg border border-white/[0.07] bg-[#10141D] p-2.5 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-bold text-slate-100">{rec.topic}</span>
+                    <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-mono-num font-bold text-sky-300">
+                      {rec.recommendedDurationSec}s · {rec.confidenceScore}%
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-amber-300/90">
+                    فرمول قلاب: {rec.hookFormula}
+                  </div>
+                  <div className="text-[11px] text-slate-400 leading-snug">{rec.reason}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
         {/* Strategist Learning Loop Banner */}
         <div
           data-testid="learning-loop-banner"
@@ -499,6 +603,16 @@ export const StepPortfolio: React.FC<StepPortfolioProps> = ({
               aria-label="درصد میانگین ماندگاری"
               className="sm:col-span-2 min-h-[40px] rounded-lg border border-white/[0.1] bg-[#090C12] px-2.5 text-xs font-mono-num text-slate-100 focus:border-amber-400 focus:outline-none"
             />
+            <select
+              value={variantLabel}
+              onChange={(e) => setVariantLabel(e.target.value as AbVariantLabel | '')}
+              aria-label="نوع نسخه A/B"
+              className="sm:col-span-2 min-h-[40px] rounded-lg border border-white/[0.1] bg-[#090C12] px-2 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
+            >
+              <option value="">نوع نسخه (اختیاری)</option>
+              <option value="A_HOOK">نسخه A (قلاب Flash-Forward)</option>
+              <option value="B_ORIGINAL">نسخه B (اصلی بدون پرش)</option>
+            </select>
             <input
               type="url"
               dir="ltr"
@@ -510,10 +624,10 @@ export const StepPortfolio: React.FC<StepPortfolioProps> = ({
             />
             <button
               type="submit"
-              className="sm:col-span-2 inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[#F5A623] px-3 text-xs font-extrabold text-slate-950 hover:bg-amber-400 transition-colors"
+              className="sm:col-span-12 inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg bg-[#F5A623] px-3 text-xs font-extrabold text-slate-950 hover:bg-amber-400 transition-colors"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              <span>افزودن</span>
+              <span>افزودن به پورتفولیو</span>
             </button>
           </form>
 
@@ -524,7 +638,20 @@ export const StepPortfolio: React.FC<StepPortfolioProps> = ({
                 className="flex flex-col gap-3 rounded-lg border border-white/[0.07] bg-[#090C12] p-3.5 sm:flex-row sm:items-center sm:justify-between"
               >
                 <div className="min-w-0 space-y-1">
-                  <div className="text-sm font-bold text-slate-100">{entry.clipTitle}</div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-bold text-slate-100">{entry.clipTitle}</span>
+                    {entry.variantLabel && (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                          entry.variantLabel === 'A_HOOK'
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : 'bg-sky-500/20 text-sky-300'
+                        }`}
+                      >
+                        {entry.variantLabel === 'A_HOOK' ? 'نسخه A (قلاب)' : 'نسخه B (اصلی)'}
+                      </span>
+                    )}
+                  </div>
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
                     <span>{entry.platform}</span>
                     {entry.category && (

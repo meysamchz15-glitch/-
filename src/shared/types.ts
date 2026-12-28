@@ -70,11 +70,37 @@ export interface BridgeHealthCheck {
   technicalCode?: string;
 }
 
+export interface TermuxDownloadProgress {
+  downloadId: string;
+  youtubeUrl: string;
+  videoId?: string | null;
+  status: 'starting' | 'downloading' | 'merging' | 'completed' | 'error';
+  percent: number;
+  downloadedText?: string;
+  totalSizeText?: string;
+  speedText?: string;
+  etaText?: string;
+  stageLabel: string;
+  filePath?: string;
+  fileName?: string;
+  error?: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
 export type BannerStyle = 'cinematic_dark' | 'viral_yellow' | 'modern_glass';
 export type ReframeMode = 'blur_bg' | 'full_zoom';
 export type AudioMode = 'clean_voice_sfx' | 'voice_sfx_bgm';
-export type BgmTrackId = 'doc_pulse' | 'tension_tick' | 'cinematic_rise' | 'phonk_drive';
+export type BgmTrackId =
+  | 'doc_pulse'
+  | 'tension_tick'
+  | 'cinematic_rise'
+  | 'phonk_drive'
+  | 'lofi_warm'
+  | 'synth_focus';
+export type HookVfxPreset = 'none' | 'pulse_flash' | 'cinematic_vignette' | 'rgb_glitch' | 'zoom_burst';
 export type CaptionPalette = 'amber_pop' | 'cyan_punch' | 'pure_contrast';
+export type CaptionMotionStyle = 'classic' | 'word_pop' | 'gold_box' | 'kinetic_bold';
 
 export interface EpisodeSummary {
   videoId: string;
@@ -90,7 +116,7 @@ export interface EpisodeSummary {
 
 export interface MomentScores {
   viralPotential: number; // 0-100
-  brandSafety: number; // 0-100 (Mohammad & Soheil Anti-Bad-PR score)
+  brandSafety: number; // Legacy numeric field (default 100); brand-safety veto removed
   verdict: 'PASS' | 'REJECT';
   rejectionReason?: string;
   hooksScore: number; // 3-second verbal hook
@@ -125,11 +151,17 @@ export interface SubtitleSegment {
 
 export interface YouTubeSeoPack {
   title: string;
+  titleEn?: string;
   description?: string;
+  descriptionEn?: string;
   pinnedComment: string;
+  pinnedCommentEn?: string;
   tags: string[];
+  tagsEn?: string[];
   hashtags?: string[];
+  hashtagsEn?: string[];
   targetAudience?: string;
+  algorithmTips?: string[];
   madeForKids?: boolean;
   categoryId?: string;
 }
@@ -150,6 +182,10 @@ export interface YouTubePublishRecord {
   publishAt?: string;
   publishedAt: string;
   thumbnailUploaded?: boolean;
+  firstCommentPosted?: boolean;
+  firstCommentId?: string;
+  firstCommentText?: string;
+  firstCommentError?: string;
 }
 
 export interface InstagramReelsPack {
@@ -192,7 +228,17 @@ export interface CtaOverlayCue {
   endSec: number;
 }
 
-export type SfxKind = 'whoosh' | 'pop' | 'boom' | 'ding' | 'riser' | 'boing';
+export type SfxKind =
+  | 'whoosh'
+  | 'pop'
+  | 'boom'
+  | 'ding'
+  | 'riser'
+  | 'boing'
+  | 'shutter'
+  | 'cash'
+  | 'heartbeat'
+  | 'glitch';
 
 export interface SfxCue {
   id: string;
@@ -260,7 +306,6 @@ export interface MobileBridgeConfig {
 
 export type AgentId =
   | 'hook_hunter'
-  | 'brand_police'
   | 'retention_director'
   | 'growth_strategist'
   | 'master_visual_editor'
@@ -313,7 +358,7 @@ export interface ClipCandidate {
   episodeId: string;
   episodeTitle: string;
   hookHeadline: string;
-  category: 'حکمت و بیزینس' | 'داستان و شوخی' | 'تلنگر و چالش ذهن' | 'خانواده و زندگی' | 'فیلتر Bad PR';
+  category: 'حکمت و بیزینس' | 'داستان و شوخی' | 'تلنگر و چالش ذهن' | 'خانواده و زندگی';
   startSec: number;
   endSec: number;
   flashForwardStartSec: number;
@@ -332,6 +377,16 @@ export interface ClipCandidate {
   agentDeliberation?: AgentDeliberationReport;
   recommendedFocusX?: number; // 0.15 - 0.85 horizontal speaker focus
   status: 'candidate' | 'clipped' | 'published';
+}
+
+export type EditorPresetId = 'fast_news' | 'cinematic_wisdom' | 'energetic_comedy';
+
+export interface EditorPresetConfig {
+  id: EditorPresetId;
+  title: string;
+  subtitle: string;
+  badge: string;
+  settings: Partial<EditorSettings>;
 }
 
 export interface EditorSettings {
@@ -355,6 +410,125 @@ export interface EditorSettings {
   showVisualCues?: boolean;
   showCtaOverlays?: boolean;
   lowRamMobileMode?: boolean;
+  hookVfxPreset?: HookVfxPreset;
+  hookIntensity?: number; // 0.5 - 1.5
+  bgmVolumePct?: number; // 5 - 35
+  enableFilmGrain?: boolean;
+  activePresetId?: EditorPresetId;
+  captionMotionStyle?: CaptionMotionStyle;
+  transformativeEdit?: TransformativeEditConfig;
+}
+
+export interface TransformativeEditConfig {
+  enabled: boolean;
+  autoColorGrade: boolean;
+  dynamicFraming: boolean;
+  subtleFilmTexture: boolean;
+  audioMasterBoost: boolean;
+  audioMicroShift?: boolean;
+  antiRepeatMotion?: boolean;
+  sourceAttributionBadge: boolean;
+  sourceAttributionLabel?: string;
+  pacingTrimTight: boolean;
+  forceHookAndCallouts: boolean;
+  originalAngleNote?: string;
+  licenseConfirmed?: boolean;
+}
+
+export interface SavedChannel {
+  id: string;
+  handle: string;
+  channelId?: string;
+  title: string;
+  url: string;
+  thumbnailUrl?: string;
+  category?: string;
+  addedAt: string;
+  lastSyncedAt?: string;
+  videoCount: number;
+}
+
+export interface SavedVideo {
+  videoId: string;
+  channelRecordId: string;
+  channelTitle: string;
+  title: string;
+  publishedAt: string;
+  thumbnailUrl: string;
+  url: string;
+  durationHintSec?: number;
+  isLiveFetched?: boolean;
+  addedAt: string;
+}
+
+export type ClientPitchAudience = 'iran_creator' | 'diaspora_farsi' | 'english_global';
+
+export interface ClientPitchResult {
+  audience: ClientPitchAudience;
+  coldDm: string;
+  followUpDm: string;
+  offerMessage: string;
+  recommendedPrice: string;
+  generatedBy: 'gemini' | 'template';
+}
+
+export type CrmLeadStage =
+  | 'new'
+  | 'sample_sent'
+  | 'negotiating'
+  | 'active_client'
+  | 'archived';
+
+export type CrmCurrency = 'TOMAN' | 'USDT';
+
+export interface CrmLead {
+  id: string;
+  name: string;
+  handleOrUrl: string;
+  platform: 'YouTube' | 'Instagram' | 'TikTok';
+  stage: CrmLeadStage;
+  dealValue: number;
+  currency: CrmCurrency;
+  nextFollowUpDate: string; // YYYY-MM-DD
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChannelRevenueHookAngle {
+  title: string;
+  hookLine: string;
+  whyItWorks: string;
+}
+
+export interface ChannelRevenueAnalysis {
+  channelTitle: string;
+  handle: string;
+  targetUrl: string;
+  videoCountAnalyzed: number;
+  estimatedMonthlyShorts: number;
+  suggestedPackageName: string;
+  suggestedPriceToman: string;
+  suggestedPriceUsd: string;
+  estimatedMonthlyViewPotential: string;
+  readinessScore: number;
+  topHookAngles: ChannelRevenueHookAngle[];
+  auditSummaryFa: string;
+  samplePitchHeadline: string;
+  generatedBy: 'gemini' | 'heuristic';
+  analyzedAt: string;
+}
+
+export interface SampleAuditPack {
+  channelTitle: string;
+  handle: string;
+  targetUrl: string;
+  executiveSummary: string;
+  hookIdeas: string[];
+  shieldGuarantees: string[];
+  recommendedTierFa: string;
+  recommendedTierUsd: string;
+  markdownReport: string;
 }
 
 export interface MediaSourceInfo {
@@ -371,6 +545,8 @@ export interface MediaSourceInfo {
   isSample?: boolean;
   isRecordedClip?: boolean;
   recordedFromRange?: { startSec: number; endSec: number };
+  isTermuxRemote?: boolean;
+  termuxFilePath?: string;
 }
 
 export interface SilenceInterval {
@@ -415,6 +591,8 @@ export interface ClippedHistoryRecord {
   updatedAt: string;
 }
 
+export type AbVariantLabel = 'A_HOOK' | 'B_ORIGINAL';
+
 export interface PortfolioEntry {
   id: string;
   episodeId: string;
@@ -433,11 +611,38 @@ export interface PortfolioEntry {
   milestone: '0-10K' | '10K+' | '50K+' | '100K+';
   category?: string;
   hookStyle?: string;
+  variantLabel?: AbVariantLabel;
+  abPairId?: string;
   createdAt: string;
 }
 
+export interface AbVariantStatsBucket {
+  variant: AbVariantLabel;
+  label: string;
+  count: number;
+  avgViews: number;
+  avgRetentionPct?: number;
+  avgViewedVsSwipedPct?: number;
+  hits100k: number;
+}
+
+export interface AbVariantComparison {
+  variantA: AbVariantStatsBucket;
+  variantB: AbVariantStatsBucket;
+  winner: AbVariantLabel | 'TIE' | 'INSUFFICIENT_DATA';
+  summaryFa: string;
+}
+
+export interface NextTopicRecommendation {
+  topic: string;
+  category: string;
+  recommendedDurationSec: number;
+  hookFormula: string;
+  reason: string;
+  confidenceScore: number;
+}
+
 export interface PromptTuningConfig {
-  minBrandSafety: number; // 50-90, default 65
   hookWeight: number; // 0.5-2.0
   adviceWeight: number; // 0.5-2.0
   storyWeight: number; // 0.5-2.0
@@ -500,3 +705,40 @@ export interface YouTubeSyncedVideoStats {
   title?: string;
 }
 
+export interface SmartKeyframeItem {
+  timeSec: number;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface TermuxSmartPackPayload {
+  ok: boolean;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  audioMimeType: string;
+  audioBase64: string;
+  keyframes: SmartKeyframeItem[];
+}
+
+export interface TermuxSectionSaveResult {
+  ok: boolean;
+  filePath: string;
+  fileName: string;
+  sizeMb: number;
+  storageDir: string;
+}
+
+export interface UploadedShortItem {
+  id: string;
+  source: MediaSourceInfo;
+  fileName: string;
+  sizeMb: number;
+  selected: boolean;
+  status: 'ready' | 'analyzing' | 'rendering' | 'done' | 'error';
+  stageText?: string;
+  candidate?: ClipCandidate;
+  renderJob?: RenderJobResult;
+  error?: string;
+}

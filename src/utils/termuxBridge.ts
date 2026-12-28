@@ -1,3 +1,15 @@
+import {
+  computeThroughputStats,
+  type DownloadProgressSnapshot,
+  type SpeedSample,
+} from './autopilotQueue';
+import type {
+  SmartKeyframeItem,
+  TermuxDownloadProgress,
+  TermuxSectionSaveResult,
+  TermuxSmartPackPayload,
+} from '../shared/types';
+
 export type BridgeConnectionMode =
   | 'local_direct'
   | 'browser_tunnel'
@@ -233,13 +245,87 @@ export async function probeTermuxEndpointDirect(
   }
 }
 
-export function probeLocalTermuxDirect(timeoutMs = 1500): Promise<DirectBridgeProbeResult> {
+export function probeLocalTermuxDirect(timeoutMs = 1100): Promise<DirectBridgeProbeResult> {
   return probeTermuxEndpointDirect(LOCAL_TERMUX_BRIDGE_URL, timeoutMs);
+}
+
+export interface BridgeLatencyGrade {
+  grade: 'fast' | 'ok' | 'slow';
+  label: string;
+  advice: string;
+}
+
+export function getBridgeLatencyGrade(latencyMs?: number): BridgeLatencyGrade | null {
+  if (typeof latencyMs !== 'number' || !Number.isFinite(latencyMs) || latencyMs < 0) {
+    return null;
+  }
+  if (latencyMs <= 120) {
+    return {
+      grade: 'fast',
+      label: 'فوق‌سریع',
+      advice: 'اتصال مستقیم محلی فعال و ایده‌آل برای دانلود سریع بدون تانل است.',
+    };
+  }
+  if (latencyMs <= 450) {
+    return {
+      grade: 'ok',
+      label: 'مناسب',
+      advice: 'سرعت پایدار است؛ صف دانلود تک‌به‌تک با اطمینان اجرا می‌شود.',
+    };
+  }
+  return {
+    grade: 'slow',
+    label: 'کند',
+    advice:
+      'پینگ بالاست؛ برای آوردن پینگ زیر ۱۰۰ms از اتصال مستقیم محلی (127.0.0.1:8787) روی همین گوشی استفاده کنید.',
+  };
+}
+
+/**
+ * Local-first auto probe: tries 127.0.0.1:8787 with a short timeout first
+ * (avoiding Cloudflare Tunnel DNS / proxy latency whenever Termux is on this phone).
+ * Only falls back to browser-direct tunnel probe when local direct is unreachable.
+ */
+export async function probeTermuxWithAutoFallback(params: {
+  tunnelUrl?: string;
+  localTimeoutMs?: number;
+  tunnelTimeoutMs?: number;
+}): Promise<{
+  preferredMode: BridgeConnectionMode;
+  localDirect: DirectBridgeProbeResult;
+  browserTunnel: DirectBridgeProbeResult | null;
+}> {
+  const localDirect = await probeLocalTermuxDirect(params.localTimeoutMs ?? 1100);
+  if (localDirect.reachable) {
+    return {
+      preferredMode: 'local_direct',
+      localDirect,
+      browserTunnel: null,
+    };
+  }
+  const cleanTunnel = params.tunnelUrl?.trim();
+  if (cleanTunnel && /^https:\/\//i.test(cleanTunnel)) {
+    const browserTunnel = await probeTermuxEndpointDirect(cleanTunnel, params.tunnelTimeoutMs ?? 3500);
+    return {
+      preferredMode: browserTunnel.reachable ? 'browser_tunnel' : 'offline',
+      localDirect,
+      browserTunnel,
+    };
+  }
+  return {
+    preferredMode: 'offline',
+    localDirect,
+    browserTunnel: null,
+  };
 }
 
 /**
  * Fetches an MP4 clip blob directly from the Termux bridge running on the same
- * phone (`127.0.0.1:8787`) or direct via the Cloudflare tunnel URL in Chrome.
+ * phone (`127.0.0.1:8787`) or direct via the Cloudflare tunnel URL in Chrome,
+ * reporting REAL byte progress, rolling speed, and ETA via ReadableStream.
+ *
+ * Importantly, `stallTimer` only activates AFTER HTTP response headers arrive,
+ * because Termux runs `yt-dlp` synchronously before flushing the MP4 bytes.
  */
 export async function fetchClipBlobFromTermuxDirect(params: {
   baseUrl: string;
@@ -248,32 +334,346 @@ export async function fetchClipBlobFromTermuxDirect(params: {
   startSec: number;
   endSec: number;
   timeoutMs?: number;
+  stallTimeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (snap: DownloadProgressSnapshot) => void;
 }): Promise<Blob> {
   const cleanBase = params.baseUrl.replace(/\/+$/, '');
   const endpoint = `${cleanBase}/clip?url=${encodeURIComponent(params.youtubeUrl)}&start=${Math.max(0, Math.floor(params.startSec))}&end=${Math.max(Math.floor(params.startSec) + 5, Math.ceil(params.endSec))}`;
-  const res = await fetch(endpoint, {
-    method: 'GET',
-    headers: {
-      'x-pairing-code': params.pairingCode,
-    },
-    signal: AbortSignal.timeout(params.timeoutMs ?? 120000),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    let errMsg = `HTTP ${res.status}`;
-    try {
-      const parsed = JSON.parse(errText) as { error?: string };
-      if (parsed.error) errMsg = parsed.error;
-    } catch {
-      if (errText.trim()) errMsg = errText.trim().slice(0, 140);
+
+  const controller = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 150000;
+  const stallTimeoutMs = params.stallTimeoutMs ?? 30000;
+  let lastByteAt = Date.now();
+  let stallTimer: ReturnType<typeof setInterval> | null = null;
+  const timer = setTimeout(
+    () => controller.abort(new Error('زمان آماده‌سازی یا دانلود برش از Termux تمام شد.')),
+    timeoutMs
+  );
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  params.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+  const startedAtMs = Date.now();
+  const samples: SpeedSample[] = [{ timeMs: startedAtMs, bytes: 0 }];
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        'x-pairing-code': params.pairingCode,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(errText) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {
+        if (errText.trim()) errMsg = errText.trim().slice(0, 140);
+      }
+      throw new Error(`دریافت مستقیم از Termux ناموفق بود: ${errMsg}`);
     }
-    throw new Error(`دریافت مستقیم از Termux ناموفق بود: ${errMsg}`);
+
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('application/json') || ct.includes('text/html')) {
+      const errText = await res.text().catch(() => '');
+      let errMsg = `نوع پاسخ نامعتبر (${ct})`;
+      try {
+        const parsed = JSON.parse(errText) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new Error(`Termux به‌جای ویدیو پیام خطا برگرداند: ${errMsg}`);
+    }
+
+    // Response headers arrived: yt-dlp finished slicing and is now streaming bytes.
+    lastByteAt = Date.now();
+    stallTimer = setInterval(() => {
+      if (Date.now() - lastByteAt > stallTimeoutMs) {
+        controller.abort(
+          new Error('دریافت دیتا از Termux متوقف شد (Stall). اتصال موبایل یا Termux را بررسی کنید.')
+        );
+      }
+    }, 4000);
+
+    const contentLenHeader = res.headers.get('content-length');
+    const parsedLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : NaN;
+    const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : null;
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const blob = await res.blob();
+      if (blob.size < 4096) {
+        throw new Error('فایل ویدیویی دریافتی از Termux صفر بایت یا ناقص است.');
+      }
+      const nowMs = Date.now();
+      const stats = computeThroughputStats({
+        samples: [
+          { timeMs: startedAtMs, bytes: 0 },
+          { timeMs: nowMs, bytes: blob.size },
+        ],
+        receivedBytes: blob.size,
+        totalBytes: blob.size,
+        startedAtMs,
+        nowMs,
+      });
+      params.onProgress?.({
+        phase: 'downloading',
+        receivedBytes: blob.size,
+        totalBytes: blob.size,
+        ...stats,
+      });
+      return blob;
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let receivedBytes = 0;
+    let lastEmitMs = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      chunks.push(value);
+      receivedBytes += value.byteLength;
+      lastByteAt = Date.now();
+
+      const nowMs = lastByteAt;
+      samples.push({ timeMs: nowMs, bytes: receivedBytes });
+      while (samples.length > 2 && samples[0].timeMs < nowMs - 5000) {
+        samples.shift();
+      }
+
+      if (params.onProgress && (nowMs - lastEmitMs >= 180 || (totalBytes && receivedBytes >= totalBytes))) {
+        lastEmitMs = nowMs;
+        const stats = computeThroughputStats({
+          samples,
+          receivedBytes,
+          totalBytes,
+          startedAtMs,
+          nowMs,
+        });
+        params.onProgress({
+          phase: 'downloading',
+          receivedBytes,
+          totalBytes,
+          ...stats,
+        });
+      }
+    }
+
+    const finalNow = Date.now();
+    const finalStats = computeThroughputStats({
+      samples,
+      receivedBytes,
+      totalBytes: totalBytes ?? receivedBytes,
+      startedAtMs,
+      nowMs: finalNow,
+    });
+    params.onProgress?.({
+      phase: 'downloading',
+      receivedBytes,
+      totalBytes: totalBytes ?? receivedBytes,
+      ...finalStats,
+      percent: 100,
+      etaSec: 0,
+    });
+
+    const blob = new Blob(chunks as BlobPart[], { type: 'video/mp4' });
+    if (blob.size < 4096) {
+      throw new Error('فایل ویدیویی دریافتی از Termux صفر بایت یا ناقص است.');
+    }
+    return blob;
+  } finally {
+    clearTimeout(timer);
+    if (stallTimer) clearInterval(stallTimer);
+    params.signal?.removeEventListener('abort', onParentAbort);
   }
-  const blob = await res.blob();
-  if (blob.size < 1024) {
-    throw new Error('فایل ویدیویی دریافتی از Termux خالی یا ناقص است.');
+}
+
+/**
+ * Fetches compressed 32kbps MP3 audio directly from Termux `/audio` when Gemini's
+ * direct YouTube URL analyzer or server proxy tunnel is unavailable.
+ */
+export async function fetchAudioBlobFromTermuxDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  youtubeUrl: string;
+  timeoutMs?: number;
+  stallTimeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<Blob> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const endpoint = `${cleanBase}/audio?url=${encodeURIComponent(params.youtubeUrl)}`;
+
+  const controller = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 150000;
+  const stallTimeoutMs = params.stallTimeoutMs ?? 30000;
+  let lastByteAt = Date.now();
+  let stallTimer: ReturnType<typeof setInterval> | null = null;
+  const timer = setTimeout(
+    () => controller.abort(new Error('زمان دریافت صوت از Termux تمام شد.')),
+    timeoutMs
+  );
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  params.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        'x-pairing-code': params.pairingCode,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      let errMsg = `HTTP ${res.status}`;
+      try {
+        const parsed = JSON.parse(errText) as { error?: string };
+        if (parsed.error) errMsg = parsed.error;
+      } catch {
+        if (errText.trim()) errMsg = errText.trim().slice(0, 140);
+      }
+      throw new Error(`دریافت صوت از Termux ناموفق بود: ${errMsg}`);
+    }
+
+    const ct = String(res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('application/json') || ct.includes('text/html')) {
+      throw new Error(`پاسخ صوتی Termux نامعتبر بود (${ct}).`);
+    }
+
+    lastByteAt = Date.now();
+    stallTimer = setInterval(() => {
+      if (Date.now() - lastByteAt > stallTimeoutMs) {
+        controller.abort(new Error('دریافت صوت از Termux متوقف شد (Stall).'));
+      }
+    }, 4000);
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const blob = await res.blob();
+      if (blob.size < 2048) {
+        throw new Error('فایل صوتی دریافتی از Termux خالی یا ناقص است.');
+      }
+      return blob;
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      chunks.push(value);
+      lastByteAt = Date.now();
+    }
+
+    const blob = new Blob(chunks as BlobPart[], { type: 'audio/mpeg' });
+    if (blob.size < 2048) {
+      throw new Error('فایل صوتی دریافتی از Termux خالی یا ناقص است.');
+    }
+    return blob;
+  } finally {
+    clearTimeout(timer);
+    if (stallTimer) clearInterval(stallTimer);
+    params.signal?.removeEventListener('abort', onParentAbort);
   }
-  return blob;
+}
+
+/**
+ * Uploads FormData via XMLHttpRequest so the browser reports REAL upload bytes,
+ * rolling speed, and ETA to the studio server.
+ */
+export function uploadFormDataWithProgress<T = unknown>(params: {
+  url: string;
+  formData: FormData;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  onProgress?: (snap: DownloadProgressSnapshot) => void;
+}): Promise<{ ok: boolean; status: number; data: T }> {
+  const { url, formData, signal, timeoutMs = 180000, onProgress } = params;
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const startedAtMs = Date.now();
+    const samples: SpeedSample[] = [{ timeMs: startedAtMs, bytes: 0 }];
+    let lastEmitMs = 0;
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = () => {
+      xhr.abort();
+      cleanup();
+      reject(Object.assign(new Error('آپلود لغو شد.'), { name: 'AbortError' }));
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    xhr.open('POST', url, true);
+    xhr.timeout = timeoutMs;
+
+    xhr.upload.onprogress = (evt) => {
+      if (!onProgress) return;
+      const nowMs = Date.now();
+      const loaded = evt.loaded;
+      const total = evt.lengthComputable && evt.total > 0 ? evt.total : null;
+      samples.push({ timeMs: nowMs, bytes: loaded });
+      while (samples.length > 2 && samples[0].timeMs < nowMs - 5000) {
+        samples.shift();
+      }
+      if (nowMs - lastEmitMs >= 160 || (total && loaded >= total)) {
+        lastEmitMs = nowMs;
+        const stats = computeThroughputStats({
+          samples,
+          receivedBytes: loaded,
+          totalBytes: total,
+          startedAtMs,
+          nowMs,
+        });
+        onProgress({
+          phase: 'uploading',
+          receivedBytes: loaded,
+          totalBytes: total,
+          ...stats,
+        });
+      }
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      let parsed: unknown = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        parsed = { error: xhr.responseText?.slice(0, 180) || `HTTP ${xhr.status}` };
+      }
+      resolve({
+        ok: xhr.status >= 200 && xhr.status < 300,
+        status: xhr.status,
+        data: parsed as T,
+      });
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error('خطای شبکه هنگام ارسال ویدیو به سرور استودیو.'));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new Error('زمان ارسال ویدیو به سرور استودیو تمام شد.'));
+    };
+
+    xhr.send(formData);
+  });
 }
 
 /**
@@ -364,5 +764,658 @@ export function describeCombinedBridgeState(params: {
     detailText:
       serverError ||
       'نه اتصال مستقیم گوشی (127.0.0.1:8787) و نه تانل Cloudflare پاسخ ندادند.',
+  };
+}
+
+export interface TermuxStorageFile {
+  name: string;
+  path: string;
+  folderLabel?: string;
+  sizeBytes: number;
+  sizeMb: number;
+  mtime: number;
+  isEpisode?: boolean;
+}
+
+export interface TermuxFileProbeResult {
+  ok: boolean;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+}
+
+export async function probeTermuxFileDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  filePath: string;
+  timeoutMs?: number;
+}): Promise<TermuxFileProbeResult | null> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  try {
+    const res = await fetch(
+      `${cleanBase}/termux-probe?path=${encodeURIComponent(params.filePath)}&code=${encodeURIComponent(params.pairingCode)}`,
+      {
+        headers: { 'x-pairing-code': params.pairingCode },
+        signal: AbortSignal.timeout(params.timeoutMs ?? 8000),
+      }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as Partial<TermuxFileProbeResult>;
+    if (!data.ok || !Number.isFinite(data.durationSec)) return null;
+    return {
+      ok: true,
+      durationSec: Number(data.durationSec || 0),
+      width: Number(data.width || 1280),
+      height: Number(data.height || 720),
+      fps: Number(data.fps || 30),
+      hasAudio: Boolean(data.hasAudio ?? true),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchTermuxFilesDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  timeoutMs?: number;
+}): Promise<TermuxStorageFile[]> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const res = await fetch(`${cleanBase}/files?code=${encodeURIComponent(params.pairingCode)}`, {
+    headers: { 'x-pairing-code': params.pairingCode },
+    signal: AbortSignal.timeout(params.timeoutMs ?? 9000),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    let errMsg = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(txt) as { error?: string };
+      if (parsed.error) errMsg = parsed.error;
+    } catch {}
+    throw new Error(`خطا در خواندن فایل‌های Termux: ${errMsg}`);
+  }
+  const data = (await res.json()) as { ok?: boolean; files?: TermuxStorageFile[] };
+  return Array.isArray(data.files) ? data.files : [];
+}
+
+function extractTermuxErrorFromText(txt: string, fallbackStatus: number): string {
+  const trimmed = (txt || '').trim();
+  if (!trimmed) return `HTTP ${fallbackStatus}`;
+  try {
+    const parsed = JSON.parse(trimmed) as { error?: string };
+    if (parsed?.error) return parsed.error;
+  } catch {
+    // Plain text fallback
+  }
+  return trimmed.slice(0, 260);
+}
+
+export async function fetchTermuxAudioBlobFromPathDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  filePath: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<Blob> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const endpoint = `${cleanBase}/termux-audio?path=${encodeURIComponent(params.filePath)}`;
+  const controller = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 90000;
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException(`زمان استخراج صوت از Termux به پایان رسید (${Math.round(timeoutMs / 1000)} ثانیه).`, 'TimeoutError'));
+  }, timeoutMs);
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      clearTimeout(timer);
+      controller.abort(params.signal.reason);
+    } else {
+      params.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  try {
+    const res = await fetch(endpoint, {
+      headers: { 'x-pairing-code': params.pairingCode },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`خطا در استخراج صوت فایل از Termux (${extractTermuxErrorFromText(txt, res.status)})`);
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json') || contentType.includes('text/html')) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`پاسخ غیرصوتی از Termux (${extractTermuxErrorFromText(txt, res.status)})`);
+    }
+    const blob = await res.blob();
+    if (blob.size < 1024) {
+      throw new Error('فایل صوتی دریافت‌شده از Termux خالی یا ناقص بود (کمتر از ۱ کیلوبایت).');
+    }
+    return blob;
+  } finally {
+    clearTimeout(timer);
+    if (params.signal) params.signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export async function fetchTermuxSliceFromPathDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  filePath: string;
+  startSec: number;
+  endSec: number;
+  timeoutMs?: number;
+  stallTimeoutMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (snap: DownloadProgressSnapshot) => void;
+}): Promise<Blob> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const s = Math.max(0, Math.floor(params.startSec));
+  const e = Math.max(s + 5, Math.ceil(params.endSec));
+  const endpoint = `${cleanBase}/termux-slice?path=${encodeURIComponent(params.filePath)}&start=${s}&end=${e}`;
+
+  const startedAtMs = Date.now();
+  const samples: SpeedSample[] = [{ timeMs: startedAtMs, bytes: 0 }];
+  const totalTimeoutMs = params.timeoutMs ?? 90000;
+  const stallTimeoutMs = params.stallTimeoutMs ?? 30000;
+  const controller = new AbortController();
+  const overallTimer = setTimeout(() => {
+    controller.abort(new DOMException(`زمان برش فایل در Termux به پایان رسید (${Math.round(totalTimeoutMs / 1000)} ثانیه).`, 'TimeoutError'));
+  }, totalTimeoutMs);
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  const resetStallTimer = () => {
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      controller.abort(new DOMException('دریافت برش ویدیو از Termux متوقف شد (عدم دریافت داده جدید).', 'TimeoutError'));
+    }, stallTimeoutMs);
+  };
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      clearTimeout(overallTimer);
+      controller.abort(params.signal.reason);
+    } else {
+      params.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+
+  try {
+    const res = await fetch(endpoint, {
+      headers: { 'x-pairing-code': params.pairingCode },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`خطا در برش فایل محلی در Termux (${extractTermuxErrorFromText(txt, res.status)})`);
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json') || contentType.includes('text/html')) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`پاسخ غیر‌ویدیویی از Termux (${extractTermuxErrorFromText(txt, res.status)})`);
+    }
+
+    const contentLenHeader = res.headers.get('content-length');
+    const parsedLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : NaN;
+    const totalBytes = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : null;
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const blob = await res.blob();
+      if (blob.size < 4096) {
+        throw new Error('برش ویدیوی دریافت‌شده از Termux خالی یا ناقص است (کمتر از ۴ کیلوبایت).');
+      }
+      return blob;
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let receivedBytes = 0;
+    let lastEmitMs = 0;
+    resetStallTimer();
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      resetStallTimer();
+      chunks.push(value);
+      receivedBytes += value.byteLength;
+      const nowMs = Date.now();
+      samples.push({ timeMs: nowMs, bytes: receivedBytes });
+
+      if (params.onProgress && (nowMs - lastEmitMs >= 150 || (totalBytes && receivedBytes >= totalBytes))) {
+        lastEmitMs = nowMs;
+        const stats = computeThroughputStats({
+          samples,
+          receivedBytes,
+          totalBytes,
+          startedAtMs,
+          nowMs,
+        });
+        params.onProgress({
+          phase: 'downloading',
+          receivedBytes,
+          totalBytes,
+          ...stats,
+        });
+      }
+    }
+
+    const finalBlob = new Blob(chunks as BlobPart[], { type: 'video/mp4' });
+    if (finalBlob.size < 4096) {
+      throw new Error('برش ویدیوی دریافت‌شده از Termux خالی یا ناقص است (کمتر از ۴ کیلوبایت).');
+    }
+    return finalBlob;
+  } finally {
+    clearTimeout(overallTimer);
+    if (stallTimer) clearTimeout(stallTimer);
+    if (params.signal) params.signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export interface ParsedYtDlpLine {
+  percent?: number;
+  totalSizeText?: string;
+  speedText?: string;
+  etaText?: string;
+  stage?: 'downloading' | 'merging';
+  destinationPath?: string;
+  mergedPath?: string;
+  errorLine?: string;
+}
+
+export function parseYtDlpProgressLine(rawLine: string): ParsedYtDlpLine | null {
+  const line = (rawLine || '').trim();
+  if (!line) return null;
+
+  const mergerMatch = line.match(/^\[Merger\]\s+Merging formats into\s+"(.+)"/i);
+  if (mergerMatch) {
+    return {
+      stage: 'merging',
+      percent: 99,
+      mergedPath: mergerMatch[1].trim(),
+    };
+  }
+
+  const alreadyMatch = line.match(/^\[download\]\s+(.+?)\s+has already been downloaded/i);
+  if (alreadyMatch) {
+    return {
+      stage: 'downloading',
+      percent: 100,
+      destinationPath: alreadyMatch[1].trim().replace(/^"|"$/g, ''),
+    };
+  }
+
+  const destMatch = line.match(/^\[download\]\s+Destination:\s+(.+)$/i);
+  if (destMatch) {
+    return {
+      stage: 'downloading',
+      destinationPath: destMatch[1].trim(),
+    };
+  }
+
+  const progMatch = line.match(
+    /\[download\]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*([^\s]+)(?:\s+at\s+([^\s]+))?(?:\s+ETA\s+([^\s]+))?/i
+  );
+  if (progMatch) {
+    const pct = Number.parseFloat(progMatch[1]);
+    return {
+      stage: 'downloading',
+      percent: Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : undefined,
+      totalSizeText: progMatch[2],
+      speedText: progMatch[3] && progMatch[3] !== 'Unknown' ? progMatch[3] : undefined,
+      etaText: progMatch[4] && progMatch[4] !== 'Unknown' ? progMatch[4] : undefined,
+    };
+  }
+
+  const completeSummaryMatch = line.match(
+    /\[download\]\s+100%\s+of\s+([^\s]+)\s+in\s+[^\s]+(?:\s+at\s+([^\s]+))?/i
+  );
+  if (completeSummaryMatch) {
+    return {
+      stage: 'downloading',
+      percent: 100,
+      totalSizeText: completeSummaryMatch[1],
+      speedText: completeSummaryMatch[2],
+      etaText: '00:00',
+    };
+  }
+
+  if (/^ERROR:/i.test(line)) {
+    return {
+      errorLine: line.replace(/^ERROR:\s*/i, '').trim(),
+    };
+  }
+
+  return null;
+}
+
+export function findDownloadedTermuxFile(
+  files: TermuxStorageFile[],
+  hint: { filePath?: string; fileName?: string; videoId?: string | null }
+): TermuxStorageFile | null {
+  if (!Array.isArray(files) || files.length === 0) return null;
+  if (hint.filePath) {
+    const byPath = files.find((f) => f.path === hint.filePath);
+    if (byPath) return byPath;
+  }
+  if (hint.fileName) {
+    const targetLower = hint.fileName.toLowerCase();
+    const byName = files.find((f) => f.name.toLowerCase() === targetLower);
+    if (byName) return byName;
+  }
+  if (hint.videoId) {
+    const idLower = hint.videoId.toLowerCase();
+    const byId = files.find(
+      (f) => f.name.toLowerCase().includes(`[${idLower}]`) || f.name.toLowerCase().includes(idLower)
+    );
+    if (byId) return byId;
+  }
+  return null;
+}
+
+export async function fetchTermuxAnalysisVideoFromPathDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  filePath: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<Blob> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const endpoint = `${cleanBase}/termux-analysis-video?path=${encodeURIComponent(params.filePath)}`;
+  const controller = new AbortController();
+  const timeoutMs = params.timeoutMs ?? 150000;
+  const timer = setTimeout(() => {
+    controller.abort(
+      new DOMException(
+        `زمان آماده‌سازی ویدیوی تحلیلی در Termux به پایان رسید (${Math.round(timeoutMs / 1000)} ثانیه).`,
+        'TimeoutError'
+      )
+    );
+  }, timeoutMs);
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      clearTimeout(timer);
+      controller.abort(params.signal.reason);
+    } else {
+      params.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  try {
+    const res = await fetch(endpoint, {
+      headers: { 'x-pairing-code': params.pairingCode },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(
+        `خطا در آماده‌سازی ویدیو از Termux (${extractTermuxErrorFromText(txt, res.status)})`
+      );
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json') || contentType.includes('text/html')) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(
+        `پاسخ غیر‌ویدیویی از Termux (${extractTermuxErrorFromText(txt, res.status)})`
+      );
+    }
+    const blob = await res.blob();
+    if (blob.size < 4096) {
+      throw new Error('فایل ویدیویی تحلیلی دریافت‌شده از Termux خالی یا ناقص بود.');
+    }
+    return blob;
+  } finally {
+    clearTimeout(timer);
+    if (params.signal) params.signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export async function triggerTermuxDownloadDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  youtubeUrl: string;
+}): Promise<{
+  ok: boolean;
+  downloadId?: string;
+  message: string;
+  existingFile?: { path: string; name: string };
+}> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const res = await fetch(
+    `${cleanBase}/download-episode?url=${encodeURIComponent(params.youtubeUrl)}`,
+    {
+      headers: { 'x-pairing-code': params.pairingCode },
+      signal: AbortSignal.timeout(12000),
+    }
+  );
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(
+      `خطا در ارسال دستور دانلود به Termux (${extractTermuxErrorFromText(txt, res.status)})`
+    );
+  }
+  return await res.json();
+}
+
+export async function pollTermuxDownloadStatusDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  downloadId: string;
+}): Promise<TermuxDownloadProgress | null> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const res = await fetch(
+    `${cleanBase}/download-status?id=${encodeURIComponent(params.downloadId)}&code=${encodeURIComponent(params.pairingCode)}`,
+    {
+      headers: { 'x-pairing-code': params.pairingCode },
+      signal: AbortSignal.timeout(6000),
+    }
+  );
+  if (res.status === 404) return null;
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(
+      `خطا در خواندن وضعیت دانلود Termux (${extractTermuxErrorFromText(txt, res.status)})`
+    );
+  }
+  const data = (await res.json()) as { ok?: boolean; job?: TermuxDownloadProgress };
+  return data.job || null;
+}
+
+export function computeSmartKeyframeTimestamps(durationSec: number, maxFrames = 8): number[] {
+  const safeDur = Number.isFinite(durationSec) && durationSec > 2 ? durationSec : 60;
+  const count = Math.max(2, Math.min(12, Math.floor(maxFrames)));
+  const startPad = Math.min(2, safeDur * 0.05);
+  const endPad = Math.max(startPad + 1, safeDur - Math.min(2, safeDur * 0.05));
+  const span = Math.max(1, endPad - startPad);
+  const result: number[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const ratio = count === 1 ? 0.5 : i / (count - 1);
+    const t = Math.round((startPad + ratio * span) * 10) / 10;
+    if (result.length === 0 || t - result[result.length - 1] >= 0.4) {
+      result.push(t);
+    }
+  }
+  return result;
+}
+
+export function buildClipFilenameFromCandidate(
+  title: string,
+  startSec: number,
+  endSec: number,
+  index = 1
+): string {
+  const cleanTitle = (title || 'short')
+    .replace(/[\\/:*?"<>|]+/g, ' ')
+    .replace(/\s+/g, '_')
+    .trim()
+    .slice(0, 42);
+  const s = Math.max(0, Math.floor(startSec));
+  const e = Math.max(s + 1, Math.ceil(endSec));
+  const padIdx = String(Math.max(1, Math.floor(index))).padStart(2, '0');
+  return `${padIdx}_${cleanTitle || 'short'}_${s}s-${e}s.mp4`;
+}
+
+export function decodeBase64ToBlob(base64: string, mimeType = 'audio/mpeg'): Blob {
+  const clean = (base64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+  const binary = atob(clean);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
+
+export async function fetchTermuxSmartPackFromPathDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  filePath: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<TermuxSmartPackPayload> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const endpoint = `${cleanBase}/termux-smart-pack?path=${encodeURIComponent(params.filePath)}`;
+  const timeoutMs = params.timeoutMs ?? 120000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(
+      new DOMException(
+        `زمان آماده‌سازی بسته سبک (صوت + فریم) در Termux تمام شد (${Math.round(timeoutMs / 1000)} ثانیه).`,
+        'TimeoutError'
+      )
+    );
+  }, timeoutMs);
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      clearTimeout(timer);
+      controller.abort(params.signal.reason);
+    } else {
+      params.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  try {
+    const res = await fetch(endpoint, {
+      headers: { 'x-pairing-code': params.pairingCode },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(
+        `خطا در استخراج بسته سریع Termux (${extractTermuxErrorFromText(txt, res.status)})`
+      );
+    }
+    const data = (await res.json()) as Partial<TermuxSmartPackPayload>;
+    if (!data?.ok || !data.audioBase64) {
+      throw new Error('بسته صوت و فریم دریافتی از Termux ناقص بود.');
+    }
+    return {
+      ok: true,
+      durationSec: Number(data.durationSec || 0),
+      width: Number(data.width || 1280),
+      height: Number(data.height || 720),
+      fps: Number(data.fps || 30),
+      audioMimeType: data.audioMimeType || 'audio/mpeg',
+      audioBase64: data.audioBase64,
+      keyframes: Array.isArray(data.keyframes) ? (data.keyframes as SmartKeyframeItem[]) : [],
+    };
+  } finally {
+    clearTimeout(timer);
+    if (params.signal) params.signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export async function fetchTermuxLightAudioFromUrlDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  youtubeUrl: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<Blob> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const endpoint = `${cleanBase}/light-hunt-audio?url=${encodeURIComponent(params.youtubeUrl)}`;
+  const timeoutMs = params.timeoutMs ?? 150000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(
+      new DOMException(
+        `زمان دریافت صوت سبک یوتیوب در Termux تمام شد (${Math.round(timeoutMs / 1000)} ثانیه).`,
+        'TimeoutError'
+      )
+    );
+  }, timeoutMs);
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      clearTimeout(timer);
+      controller.abort(params.signal.reason);
+    } else {
+      params.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  try {
+    const res = await fetch(endpoint, {
+      headers: { 'x-pairing-code': params.pairingCode },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(
+        `خطا در دریافت صوت سبک از Termux (${extractTermuxErrorFromText(txt, res.status)})`
+      );
+    }
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('application/json') || ct.includes('text/html')) {
+      const txt = await res.text().catch(() => '');
+      throw new Error(`پاسخ غیرصوتی از Termux (${extractTermuxErrorFromText(txt, res.status)})`);
+    }
+    const blob = await res.blob();
+    if (blob.size < 2048) {
+      throw new Error('صوت سبک دریافت‌شده از Termux خالی یا ناقص است.');
+    }
+    return blob;
+  } finally {
+    clearTimeout(timer);
+    if (params.signal) params.signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export async function saveClipSectionToPhoneViaTermuxDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  youtubeUrl?: string;
+  localFilePath?: string;
+  startSec: number;
+  endSec: number;
+  fileName: string;
+  timeoutMs?: number;
+}): Promise<TermuxSectionSaveResult> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const s = Math.max(0, Math.floor(params.startSec));
+  const e = Math.max(s + 5, Math.ceil(params.endSec));
+  const endpoint = params.localFilePath
+    ? `${cleanBase}/termux-slice?path=${encodeURIComponent(params.localFilePath)}&start=${s}&end=${e}&save=1&mode=save_only&filename=${encodeURIComponent(params.fileName)}`
+    : `${cleanBase}/clip?url=${encodeURIComponent(params.youtubeUrl || '')}&start=${s}&end=${e}&save=1&mode=save_only&filename=${encodeURIComponent(params.fileName)}`;
+
+  const res = await fetch(endpoint, {
+    headers: { 'x-pairing-code': params.pairingCode },
+    signal: AbortSignal.timeout(params.timeoutMs ?? 150000),
+  });
+  const txt = await res.text().catch(() => '');
+  let parsed: Partial<TermuxSectionSaveResult> & { error?: string } = {};
+  try {
+    parsed = JSON.parse(txt);
+  } catch {}
+  if (!res.ok || !parsed.ok || !parsed.filePath) {
+    throw new Error(parsed.error || `ذخیره تیکه شورتس روی گوشی ناموفق بود (HTTP ${res.status})`);
+  }
+  return {
+    ok: true,
+    filePath: parsed.filePath,
+    fileName: parsed.fileName || params.fileName,
+    sizeMb: Number(parsed.sizeMb || 0),
+    storageDir: parsed.storageDir || 'Download/SoheilShorts/Clips',
   };
 }

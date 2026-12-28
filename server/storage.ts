@@ -3,11 +3,14 @@ import path from 'node:path';
 import type {
   ClipCandidate,
   ClippedHistoryRecord,
+  CrmLead,
   EpisodeSummary,
   MediaSourceInfo,
   MobileBridgeConfig,
   PortfolioEntry,
   RenderJobResult,
+  SavedChannel,
+  SavedVideo,
 } from '../src/shared/types';
 import { generatePairingCode } from '../src/utils/clipMath';
 
@@ -20,18 +23,33 @@ const DB_FILE = path.resolve(DATA_ROOT, 'studio-db.json');
 
 export interface StudioDatabase {
   episodes: EpisodeSummary[];
+  savedChannels: SavedChannel[];
+  savedVideos: SavedVideo[];
   sources: Record<string, MediaSourceInfo>;
   candidatesByEpisode: Record<string, ClipCandidate[]>;
   clippedHistory: ClippedHistoryRecord[];
   portfolio: PortfolioEntry[];
+  crmLeads: CrmLead[];
   jobs: Record<string, RenderJobResult>;
   mobileBridge: MobileBridgeConfig;
 }
 
+const DEFAULT_SAVED_CHANNELS: SavedChannel[] = [
+  {
+    id: 'soheileghtesadi-official',
+    handle: '@SoheilEghtesadi-Official',
+    title: 'Soheil Eghtesadi',
+    url: 'https://www.youtube.com/@SoheilEghtesadi-Official',
+    category: 'پادکست اقتصاد و بیزینس',
+    addedAt: '2026-12-01T12:00:00.000Z',
+    videoCount: 0,
+  },
+];
+
 function createDefaultMobileBridge(): MobileBridgeConfig {
   return {
     pairingCode: generatePairingCode(),
-    capturePreference: 'ask',
+    capturePreference: 'termux',
     ytdlnisEnabled: true,
     termuxEnabled: true,
   };
@@ -39,6 +57,8 @@ function createDefaultMobileBridge(): MobileBridgeConfig {
 
 const DEFAULT_DB: StudioDatabase = {
   episodes: [],
+  savedChannels: DEFAULT_SAVED_CHANNELS,
+  savedVideos: [],
   sources: {},
   candidatesByEpisode: {},
   clippedHistory: [],
@@ -70,6 +90,7 @@ const DEFAULT_DB: StudioDatabase = {
       createdAt: '2026-12-05T18:10:00.000Z',
     },
   ],
+  crmLeads: [],
   jobs: {},
   mobileBridge: createDefaultMobileBridge(),
 };
@@ -113,12 +134,18 @@ export function readDb(): StudioDatabase {
         rawBridge?.capturePreference === 'screen_rec' ||
         rawBridge?.capturePreference === 'ask'
           ? rawBridge.capturePreference
-          : 'ask',
+          : 'termux',
       ytdlnisEnabled: rawBridge?.ytdlnisEnabled !== false,
       termuxEnabled: rawBridge?.termuxEnabled !== false,
     };
+    const savedChannels =
+      Array.isArray(parsed.savedChannels) && parsed.savedChannels.length > 0
+        ? parsed.savedChannels
+        : structuredClone(DEFAULT_SAVED_CHANNELS);
     const db: StudioDatabase = {
       episodes: Array.isArray(parsed.episodes) ? parsed.episodes : [],
+      savedChannels,
+      savedVideos: Array.isArray(parsed.savedVideos) ? parsed.savedVideos : [],
       sources: parsed.sources && typeof parsed.sources === 'object' ? parsed.sources : {},
       candidatesByEpisode:
         parsed.candidatesByEpisode && typeof parsed.candidatesByEpisode === 'object'
@@ -126,6 +153,7 @@ export function readDb(): StudioDatabase {
           : {},
       clippedHistory: Array.isArray(parsed.clippedHistory) ? parsed.clippedHistory : [],
       portfolio: Array.isArray(parsed.portfolio) ? parsed.portfolio : DEFAULT_DB.portfolio,
+      crmLeads: Array.isArray(parsed.crmLeads) ? parsed.crmLeads : [],
       jobs: parsed.jobs && typeof parsed.jobs === 'object' ? parsed.jobs : {},
       mobileBridge,
     };

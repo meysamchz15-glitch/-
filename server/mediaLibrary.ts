@@ -116,6 +116,56 @@ export function synthesizeBgmTrackWav(params: {
       const val = (bass + cowbell) * fadeIn * fadeOut * 0.46;
       bgmPcm.writeInt16LE(Math.round(Math.max(-0.9, Math.min(0.9, val)) * 32767), i * 2);
     }
+  } else if (params.trackId === 'lofi_warm') {
+    // 82 BPM warm lo-fi Rhodes chords + soft brushed pulse
+    const beatSec = 60 / 82;
+    const chords = [
+      [174.61, 220.0, 261.63, 329.63], // Fmaj7
+      [164.81, 196.0, 246.94, 293.66], // Em7
+      [146.83, 174.61, 220.0, 261.63], // Dm7
+      [130.81, 164.81, 196.0, 246.94], // Cmaj7
+    ];
+    for (let i = 0; i < totalSamples; i++) {
+      const t = i / sampleRate;
+      const chord = chords[Math.floor(t / (beatSec * 4)) % chords.length];
+      const barPos = (t % (beatSec * 4)) / (beatSec * 4);
+      const env = Math.sin(Math.PI * Math.min(1, barPos * 1.15)) * 0.8 + 0.2;
+      const keys =
+        (Math.sin(2 * Math.PI * chord[0] * t) * 0.32 +
+          Math.sin(2 * Math.PI * chord[1] * t) * 0.26 +
+          Math.sin(2 * Math.PI * chord[2] * t) * 0.22 +
+          Math.sin(2 * Math.PI * chord[3] * t) * 0.16) *
+        env *
+        0.22;
+      const beatPhase = (t % beatSec) / beatSec;
+      const softKick = Math.exp(-18 * beatPhase) * Math.sin(2 * Math.PI * 62 * t) * 0.18;
+      const crackle = (Math.random() * 2 - 1) * 0.008;
+      const fadeIn = Math.min(1, t / 1.0);
+      const fadeOut = Math.min(1, Math.max(0, (durationSec - t) / 1.0));
+      const val = (keys + softKick + crackle) * fadeIn * fadeOut * 0.54;
+      bgmPcm.writeInt16LE(Math.round(Math.max(-0.9, Math.min(0.9, val)) * 32767), i * 2);
+    }
+  } else if (params.trackId === 'synth_focus') {
+    // 108 BPM modern business synth arpeggio pulse
+    const stepSec = 60 / 108 / 2;
+    const arp = [220.0, 261.63, 329.63, 392.0, 329.63, 261.63, 293.66, 392.0];
+    const bassLine = [55.0, 65.41, 73.42, 49.0];
+    for (let i = 0; i < totalSamples; i++) {
+      const t = i / sampleRate;
+      const stepIdx = Math.floor(t / stepSec) % arp.length;
+      const stepPhase = (t % stepSec) / stepSec;
+      const bassFreq = bassLine[Math.floor(t / (stepSec * 8)) % bassLine.length];
+      const pluck =
+        (Math.sin(2 * Math.PI * arp[stepIdx] * t) * 0.7 +
+          Math.sin(2 * Math.PI * arp[stepIdx] * 2 * t) * 0.25) *
+        Math.exp(-8 * stepPhase) *
+        0.16;
+      const sub = Math.sin(2 * Math.PI * bassFreq * t) * 0.22;
+      const fadeIn = Math.min(1, t / 0.7);
+      const fadeOut = Math.min(1, Math.max(0, (durationSec - t) / 0.9));
+      const val = (pluck + sub) * fadeIn * fadeOut * 0.5;
+      bgmPcm.writeInt16LE(Math.round(Math.max(-0.9, Math.min(0.9, val)) * 32767), i * 2);
+    }
   } else {
     // doc_pulse default
     const chords = [
@@ -157,7 +207,11 @@ export async function ensureStudioLibraryAssetFile(presetId: string): Promise<{
   if (presetId.startsWith('studio-bgm-')) {
     const raw = presetId.replace('studio-bgm-', '');
     const trackId: BgmTrackId =
-      raw === 'tension_tick' || raw === 'cinematic_rise' || raw === 'phonk_drive'
+      raw === 'tension_tick' ||
+      raw === 'cinematic_rise' ||
+      raw === 'phonk_drive' ||
+      raw === 'lofi_warm' ||
+      raw === 'synth_focus'
         ? raw
         : 'doc_pulse';
     const filename = `lib_bgm_${trackId}.wav`;
@@ -174,7 +228,7 @@ export async function ensureStudioLibraryAssetFile(presetId: string): Promise<{
     const filePath = resolveSafePath(LIBRARY_CACHE_DIR, filename);
     if (!fs.existsSync(filePath)) {
       const sampleRate = 44100;
-      const durationSec = kind === 'riser' ? 0.75 : kind === 'ding' ? 0.6 : 0.45;
+      const durationSec = kind === 'riser' ? 0.75 : kind === 'ding' ? 0.6 : kind === 'cash' ? 0.55 : 0.45;
       const totalSamples = Math.floor(durationSec * sampleRate);
       const pcm = Buffer.alloc(totalSamples * 2);
       for (let i = 0; i < totalSamples; i++) {
@@ -193,6 +247,22 @@ export async function ensureStudioLibraryAssetFile(presetId: string): Promise<{
             (Math.sin(2 * Math.PI * 1046.5 * t) * 0.55 + Math.sin(2 * Math.PI * 1568 * t) * 0.3) *
             Math.exp(-5.5 * p) *
             0.5;
+        } else if (kind === 'shutter') {
+          const c1 = Math.exp(-36 * p);
+          const c2 = p > 0.22 ? Math.exp(-40 * (p - 0.22)) * 0.85 : 0;
+          v = (Math.random() * 2 - 1) * (c1 + c2) * 0.55;
+        } else if (kind === 'cash') {
+          const n1 = Math.sin(2 * Math.PI * 1567.98 * t) * Math.exp(-8 * p);
+          const n2 = t > 0.05 ? Math.sin(2 * Math.PI * 2093.0 * (t - 0.05)) * Math.exp(-7 * (p - 0.09)) : 0;
+          const n3 = t > 0.1 ? Math.sin(2 * Math.PI * 2637.02 * (t - 0.1)) * Math.exp(-6 * (p - 0.18)) : 0;
+          v = (n1 + n2 + n3) * 0.26;
+        } else if (kind === 'heartbeat') {
+          const b1 = p < 0.4 ? Math.sin(2 * Math.PI * 72 * t) * Math.exp(-14 * p) : 0;
+          const b2 = p >= 0.42 ? Math.sin(2 * Math.PI * 62 * (t - 0.19)) * Math.exp(-16 * (p - 0.42)) * 0.78 : 0;
+          v = (b1 + b2) * 0.65;
+        } else if (kind === 'glitch') {
+          const f = p < 0.25 ? 520 : p < 0.5 ? 140 : p < 0.75 ? 940 : 220;
+          v = Math.sign(Math.sin(2 * Math.PI * f * t)) * Math.exp(-5 * p) * 0.28;
         } else {
           // riser
           const freq = 180 * Math.pow(4.6, p);
@@ -263,6 +333,9 @@ export async function ensureStudioLibraryAssetFile(presetId: string): Promise<{
         clock: { bg: '#160D12', fg: '#F5A623', title: '90 SECONDS', sub: 'TIME LEVERAGE' },
         brain: { bg: '#0D1422', fg: '#38BDF8', title: 'FOCUS MODE', sub: 'DEEP STRATEGY' },
         finance: { bg: '#12100A', fg: '#F5A623', title: 'SMART MONEY', sub: 'CAPITAL FLOW' },
+        focus: { bg: '#1A0F14', fg: '#F43F5E', title: 'ALERT TRAP', sub: 'AVOID MISTAKE' },
+        growth: { bg: '#0A1614', fg: '#10B981', title: 'SKILL UP', sub: 'COMPOUND GROWTH' },
+        wealth: { bg: '#161209', fg: '#F5A623', title: 'PEAK WIN', sub: 'WEALTH RESULT' },
       };
       const cfg = accents[slug] || accents.finance;
       const svg = `<svg width="480" height="480" xmlns="http://www.w3.org/2000/svg">

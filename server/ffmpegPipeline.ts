@@ -6,6 +6,7 @@ import sharp from 'sharp';
 import type {
   BannerStyle,
   BgmTrackId,
+  CaptionMotionStyle,
   CaptionPalette,
   CoverStyleTemplate,
   CtaOverlayCue,
@@ -112,6 +113,84 @@ export async function probeMedia(filePath: string): Promise<ProbeResult> {
     hasAudio: Boolean(audioStream),
     fps,
   };
+}
+
+export async function probeAudioOnly(filePath: string): Promise<ProbeResult> {
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    ['-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filePath],
+    { timeout: 15000 }
+  );
+
+  const info = JSON.parse(stdout) as {
+    format?: { duration?: string };
+    streams?: Array<{
+      codec_type?: string;
+      width?: number;
+      height?: number;
+      r_frame_rate?: string;
+    }>;
+  };
+
+  const videoStream = info.streams?.find((s) => s.codec_type === 'video');
+  const audioStream = info.streams?.find((s) => s.codec_type === 'audio');
+
+  if (!audioStream) {
+    throw new Error('فایل صوتی ارسالی فاقد ترک صوتی معتبر است.');
+  }
+
+  let fps = 30;
+  if (videoStream?.r_frame_rate && videoStream.r_frame_rate.includes('/')) {
+    const [num, den] = videoStream.r_frame_rate.split('/').map(Number);
+    if (num > 0 && den > 0) fps = Math.round((num / den) * 100) / 100;
+  }
+
+  const durationSec = Math.max(1, Number(info.format?.duration || 0));
+  return {
+    durationSec,
+    width: Number(videoStream?.width || 1280),
+    height: Number(videoStream?.height || 720),
+    hasAudio: true,
+    fps,
+  };
+}
+
+export async function buildCompactAnalysisVideo(
+  inputPath: string,
+  outputMp4Path: string
+): Promise<ProbeResult> {
+  await probeMedia(inputPath);
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-i',
+      inputPath,
+      '-vf',
+      "fps=0.5,scale='trunc(min(480,iw)/2)*2':-2",
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-crf',
+      '30',
+      '-pix_fmt',
+      'yuv420p',
+      '-c:a',
+      'aac',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-b:a',
+      '32k',
+      '-movflags',
+      '+faststart',
+      outputMp4Path,
+    ],
+    { timeout: 180000, maxBuffer: 10 * 1024 * 1024 }
+  );
+  return probeMedia(outputMp4Path);
 }
 
 export async function normalizeUploadedMediaToMp4(
@@ -506,6 +585,47 @@ function synthesizeSfxAndBgmWav(params: {
     }
   };
 
+  const addShutter = (startSample: number) => {
+    const len = Math.floor(0.16 * sampleRate);
+    for (let i = 0; i < len && startSample + i < totalSamples; i++) {
+      const p = i / len;
+      const c1 = Math.exp(-36 * p);
+      const c2 = p > 0.42 ? Math.exp(-40 * (p - 0.42)) * 0.85 : 0;
+      sfxBuffer[startSample + i] += (Math.random() * 2 - 1) * (c1 + c2) * 0.44;
+    }
+  };
+
+  const addCash = (startSample: number) => {
+    const len = Math.floor(0.55 * sampleRate);
+    for (let i = 0; i < len && startSample + i < totalSamples; i++) {
+      const t = i / sampleRate;
+      const n1 = Math.sin(2 * Math.PI * 1567.98 * t) * Math.exp(-10 * t);
+      const n2 = t > 0.045 ? Math.sin(2 * Math.PI * 2093.0 * (t - 0.045)) * Math.exp(-9 * (t - 0.045)) : 0;
+      const n3 = t > 0.09 ? Math.sin(2 * Math.PI * 2637.02 * (t - 0.09)) * Math.exp(-7 * (t - 0.09)) : 0;
+      sfxBuffer[startSample + i] += (n1 + n2 + n3) * 0.24;
+    }
+  };
+
+  const addHeartbeat = (startSample: number) => {
+    const len = Math.floor(0.45 * sampleRate);
+    for (let i = 0; i < len && startSample + i < totalSamples; i++) {
+      const t = i / sampleRate;
+      const b1 = t < 0.18 ? Math.sin(2 * Math.PI * 74 * t) * Math.exp(-18 * t) : 0;
+      const b2 = t >= 0.2 ? Math.sin(2 * Math.PI * 62 * (t - 0.2)) * Math.exp(-20 * (t - 0.2)) * 0.78 : 0;
+      sfxBuffer[startSample + i] += (b1 + b2) * 0.56;
+    }
+  };
+
+  const addGlitch = (startSample: number) => {
+    const len = Math.floor(0.18 * sampleRate);
+    for (let i = 0; i < len && startSample + i < totalSamples; i++) {
+      const t = i / sampleRate;
+      const p = i / len;
+      const f = p < 0.25 ? 520 : p < 0.5 ? 140 : p < 0.75 ? 940 : 220;
+      sfxBuffer[startSample + i] += Math.sign(Math.sin(2 * Math.PI * f * t)) * Math.exp(-6 * p) * 0.22;
+    }
+  };
+
   for (const ev of params.sfxEvents) {
     const idx = Math.max(0, Math.floor(ev.timeSec * sampleRate));
     if (ev.kind === 'whoosh') addWhoosh(idx);
@@ -513,6 +633,10 @@ function synthesizeSfxAndBgmWav(params: {
     else if (ev.kind === 'ding') addDing(idx);
     else if (ev.kind === 'riser') addRiser(idx);
     else if (ev.kind === 'boing') addBoing(idx);
+    else if (ev.kind === 'shutter') addShutter(idx);
+    else if (ev.kind === 'cash') addCash(idx);
+    else if (ev.kind === 'heartbeat') addHeartbeat(idx);
+    else if (ev.kind === 'glitch') addGlitch(idx);
     else addBoom(idx);
   }
 
@@ -648,16 +772,33 @@ async function renderWatermarkPng(params: {
   await sharp(Buffer.from(svg)).png().toFile(params.outPath);
 }
 
+async function renderAttributionBadgePng(params: {
+  outPath: string;
+  label: string;
+}): Promise<void> {
+  const clean = escapeXml(`Source: ${params.label.trim().slice(0, 28) || 'Original Creator'}`);
+  const svg = `
+  <svg width="360" height="44" xmlns="http://www.w3.org/2000/svg">
+    <rect x="2" y="2" width="356" height="40" rx="12" fill="rgba(7,9,14,0.72)" stroke="rgba(245,166,35,0.45)" stroke-width="1.2"/>
+    <text x="180" y="28" text-anchor="middle" fill="#F1F5F9" font-family="IBM Plex Mono, Vazirmatn, sans-serif" font-size="18" font-weight="600">
+      ${clean}
+    </text>
+  </svg>`;
+  await sharp(Buffer.from(svg)).png().toFile(params.outPath);
+}
+
 async function renderSubtitlePng(params: {
   outPath: string;
   segment: SubtitleSegment;
   palette: CaptionPalette;
+  motionStyle?: CaptionMotionStyle;
 }): Promise<void> {
   const accent = getCaptionAccentColor(params.palette);
+  const style = params.motionStyle || 'word_pop';
   const words = params.segment.text.trim().split(/\s+/).filter(Boolean);
-  const lines = wrapPersianLines(params.segment.text, 20).slice(0, 2);
+  const lines = wrapPersianLines(params.segment.text, style === 'kinetic_bold' ? 18 : 20).slice(0, 2);
 
-  // Highlight key emphasis word (last or middle energetic word)
+  // Highlight key emphasis word (middle or energetic final word)
   const highlightWord =
     words.length > 2 ? words[Math.floor(words.length / 2)] : words[words.length - 1] || '';
 
@@ -665,12 +806,22 @@ async function renderSubtitlePng(params: {
     const parts = line.split(/\s+/).filter(Boolean);
     return parts
       .map((w) => {
-        const isHot = params.segment.isEmphasis && w === highlightWord;
+        const isHot =
+          (params.segment.isEmphasis || style === 'word_pop' || style === 'kinetic_bold') &&
+          w === highlightWord;
         const fill = isHot ? accent : '#FFFFFF';
         return `<tspan fill="${fill}">${escapeXml(w)}</tspan>`;
       })
       .join(' ');
   };
+
+  const fontSize1 = style === 'kinetic_bold' ? 56 : 52;
+  const fontSize2 = style === 'kinetic_bold' ? 52 : 50;
+  const strokeWidth = style === 'kinetic_bold' ? 13 : 11;
+  const boxPlate =
+    style === 'gold_box'
+      ? `<rect x="44" y="40" width="732" height="${lines[1] ? 188 : 112}" rx="28" fill="rgba(9,12,18,0.82)" stroke="${accent}" stroke-opacity="0.65" stroke-width="2.5"/>`
+      : '';
 
   // Sized 820px wide (drawn at x=56 so x<=876, safely avoiding right-edge Shorts action rail)
   const svg = `
@@ -680,17 +831,18 @@ async function renderSubtitlePng(params: {
         <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.92"/>
       </filter>
     </defs>
+    ${boxPlate}
     <g filter="url(#shadow)">
       <text x="410" y="110" text-anchor="middle" direction="rtl" unicode-bidi="embed" xml:space="preserve"
-        font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="52" font-weight="900"
-        stroke="#000000" stroke-width="11" paint-order="stroke">
+        font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="${fontSize1}" font-weight="900"
+        stroke="#000000" stroke-width="${strokeWidth}" paint-order="stroke">
         ${renderLineTspans(lines[0] || '')}
       </text>
       ${
         lines[1]
           ? `<text x="410" y="190" text-anchor="middle" direction="rtl" unicode-bidi="embed" xml:space="preserve"
-              font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="50" font-weight="900"
-              stroke="#000000" stroke-width="11" paint-order="stroke">
+              font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="${fontSize2}" font-weight="900"
+              stroke="#000000" stroke-width="${strokeWidth}" paint-order="stroke">
               ${renderLineTspans(lines[1])}
             </text>`
           : ''
@@ -1127,6 +1279,17 @@ export async function renderVerticalShort(params: {
     watermarkHandle: params.settings.watermarkHandle,
   });
 
+  const tf = params.settings.transformativeEdit;
+  let attributionPng: string | null = null;
+  if (tf?.enabled && tf.sourceAttributionBadge) {
+    attributionPng = path.join(params.workDir, 'attribution.png');
+    await renderAttributionBadgePng({
+      outPath: attributionPng,
+      label: tf.sourceAttributionLabel || params.settings.watermarkHandle || 'Creator',
+    });
+  }
+
+  const motionStyle: CaptionMotionStyle = params.settings.captionMotionStyle || 'word_pop';
   const activeSubtitles = params.subtitles.slice(0, 26);
   const subOverlayPaths: Array<{ path: string; startSec: number; endSec: number }> = [];
   for (let i = 0; i < activeSubtitles.length; i++) {
@@ -1136,6 +1299,7 @@ export async function renderVerticalShort(params: {
       outPath: p,
       segment: sub,
       palette: params.settings.captionPalette,
+      motionStyle,
     });
     subOverlayPaths.push({ path: p, startSec: sub.startSec, endSec: sub.endSec });
   }
@@ -1223,6 +1387,11 @@ export async function renderVerticalShort(params: {
   inputArgs.push('-i', bannerPng);
   const watermarkInputIdx = nextInputIdx++;
   inputArgs.push('-i', watermarkPng);
+  let attributionInputIdx = -1;
+  if (attributionPng) {
+    attributionInputIdx = nextInputIdx++;
+    inputArgs.push('-i', attributionPng);
+  }
 
   const subInputs: Array<{ idx: number; startSec: number; endSec: number }> = [];
   for (const sub of subOverlayPaths) {
@@ -1322,6 +1491,10 @@ export async function renderVerticalShort(params: {
   filters.push(`[${lastV}][${bannerInputIdx}:v]overlay=52:114[vban]`);
   filters.push(`[vban][${watermarkInputIdx}:v]overlay=54:1444[vwm]`);
   lastV = 'vwm';
+  if (attributionInputIdx >= 0) {
+    filters.push(`[${lastV}][${attributionInputIdx}:v]overlay=668:1449[vattr]`);
+    lastV = 'vattr';
+  }
 
   // 4. Overlay Picture-in-Box Visual Illustrations or Stock B-Roll opposite Speaker Face
   visualInputs.forEach((vi, idx) => {
@@ -1359,13 +1532,17 @@ export async function renderVerticalShort(params: {
     lastV = outLabel;
   });
 
-  // 6. Overlay Kinetic Persian Subtitles inside Safe Zone (clear of right-edge icons & bottom bar)
+  // 6. Overlay Kinetic Persian Subtitles inside Safe Zone (with optional pop entrance)
   subInputs.forEach((sub, idx) => {
     const outLabel = `vsub${idx}`;
+    const st = sub.startSec.toFixed(2);
+    const en = sub.endSec.toFixed(2);
+    const yExpr =
+      motionStyle === 'word_pop' || motionStyle === 'kinetic_bold'
+        ? `'if(lt(t-${st}\\,0.16)\\,1165+(1-(t-${st})/0.16)*26\\,1165)'`
+        : '1165';
     filters.push(
-      `[${lastV}][${sub.idx}:v]overlay=56:1165:enable='between(t,${sub.startSec.toFixed(
-        2
-      )},${sub.endSec.toFixed(2)})'[${outLabel}]`
+      `[${lastV}][${sub.idx}:v]overlay=56:${yExpr}:enable='between(t,${st},${en})'[${outLabel}]`
     );
     lastV = outLabel;
   });
@@ -1393,17 +1570,79 @@ export async function renderVerticalShort(params: {
     lastV = 'vfinal';
   }
 
-  // 7. Audio Mix: -14 LUFS Speech + SFX + Optional -14dB Sidechain-Ducked BGM
-  if (params.settings.normalizeLufs) {
-    filters.push(`[acut]loudnorm=I=-14:TP=-1.5:LRA=11[avoice]`);
+  // 6b. Subtle Hook Visual FX (VFX) in the first 3 seconds for retention boost
+  const vfxPreset = params.settings.hookVfxPreset || 'none';
+  if (vfxPreset === 'cinematic_vignette') {
+    filters.push(`[${lastV}]vignette=angle=PI/4.5:eval=init[vfx_out]`);
+    lastV = 'vfx_out';
+  } else if (vfxPreset === 'pulse_flash') {
+    filters.push(
+      `[${lastV}]eq=brightness='if(lt(t\\,0.45)\\,0.14*(1-t/0.45)\\,0)':contrast='if(lt(t\\,2.8)\\,1.08\\,1.02)':eval=frame[vfx_out]`
+    );
+    lastV = 'vfx_out';
+  } else if (vfxPreset === 'rgb_glitch') {
+    filters.push(
+      `[${lastV}]rgbashift=rh=6:bh=-6:edge=smear:enable='lt(t,0.55)'[vfx_out]`
+    );
+    lastV = 'vfx_out';
+  } else if (vfxPreset === 'zoom_burst') {
+    filters.push(
+      `[${lastV}]eq=contrast='if(lt(t\\,2.5)\\,1.12\\,1.03)':saturation='if(lt(t\\,2.5)\\,1.18\\,1.04)':eval=frame[vfx_out]`
+    );
+    lastV = 'vfx_out';
+  }
+
+  // 6c. Transformative 5-Agent Editorial Grade & Texture (when enabled)
+  if (tf?.enabled && tf.autoColorGrade) {
+    filters.push(
+      `[${lastV}]eq=contrast=1.07:brightness=0.015:saturation=1.12,colorbalance=rs=0.02:gs=0.0:bs=-0.02[vgrade]`
+    );
+    lastV = 'vgrade';
+  }
+  if ((tf?.enabled && tf.subtleFilmTexture) || params.settings.enableFilmGrain) {
+    filters.push(`[${lastV}]noise=alls=4:allf=t+u[vgrain]`);
+    lastV = 'vgrain';
+    if (vfxPreset !== 'cinematic_vignette') {
+      filters.push(`[${lastV}]vignette=angle=PI/5:eval=init[vtvig]`);
+      lastV = 'vtvig';
+    }
+  }
+
+  if (tf?.enabled && tf.antiRepeatMotion) {
+    filters.push(
+      `[${lastV}]crop=w='iw*(1-0.028*abs(sin(t*0.65)))':h='ih*(1-0.028*abs(sin(t*0.65)))':x='(iw-ow)/2':y='(ih-oh)/2',scale=1080:1920[varm]`
+    );
+    lastV = 'varm';
+  }
+
+  // 7. Audio Mix: Optional Transformative Speech Mastering + Micro Pitch Shift + -14 LUFS + SFX + Sidechain-Ducked BGM
+  const voiceChainParts: string[] = [];
+  if (tf?.enabled && tf.audioMicroShift) {
+    voiceChainParts.push('asetrate=44100*1.012', 'aresample=44100', 'atempo=0.988142');
+  }
+  if (tf?.enabled && tf.audioMasterBoost) {
+    voiceChainParts.push(
+      'highpass=f=80',
+      'equalizer=f=220:width_type=q:width=1.2:g=1.2',
+      'equalizer=f=3200:width_type=q:width=1.4:g=2.5',
+      'acompressor=threshold=-18dB:ratio=3:attack=15:release=120'
+    );
+  }
+  if (params.settings.normalizeLufs || (tf?.enabled && tf.audioMasterBoost)) {
+    voiceChainParts.push('loudnorm=I=-14:TP=-1.5:LRA=11');
+  }
+  if (voiceChainParts.length > 0) {
+    filters.push(`[acut]${voiceChainParts.join(',')}[avoice]`);
   } else {
     filters.push(`[acut]acopy[avoice]`);
   }
 
   if (bgmInputIdx >= 0) {
+    const pct = Math.max(5, Math.min(35, params.settings.bgmVolumePct ?? 14));
+    const bgmGain = Number((pct / 70).toFixed(3)); // maps 14% -> ~0.20 (-14dB)
     filters.push(`[avoice]asplit=2[av1][avsc]`);
     filters.push(
-      `[${bgmInputIdx}:a]volume=-14dB[abgm_raw];[abgm_raw][avsc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=320[abgm_ducked]`
+      `[${bgmInputIdx}:a]volume=${bgmGain}[abgm_raw];[abgm_raw][avsc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=320[abgm_ducked]`
     );
     filters.push(
       `[av1][1:a][abgm_ducked]amix=inputs=3:duration=first:dropout_transition=0:normalize=0[afinal]`
@@ -1426,6 +1665,12 @@ export async function renderVerticalShort(params: {
     `[${lastV}]`,
     '-map',
     '[afinal]',
+    '-map_metadata',
+    '-1',
+    '-metadata',
+    `title=${params.hookHeadline.slice(0, 80)}`,
+    '-metadata',
+    `comment=${tf?.enabled ? 'Edited with transformative vertical framing, captions & audio mastering' : 'Studio Vertical Short'}`,
     '-c:v',
     'libx264',
     '-preset',

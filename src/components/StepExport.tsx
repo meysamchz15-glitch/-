@@ -18,6 +18,8 @@ import {
   ListChecks,
   Lock,
   LogOut,
+  MessageSquare,
+  Package,
   Play,
   Share2,
   ShieldCheck,
@@ -28,6 +30,7 @@ import {
   Video,
 } from 'lucide-react';
 import type {
+  AbVariantLabel,
   ClipCandidate,
   CoverStyleTemplate,
   EditableCoverLayerState,
@@ -38,12 +41,14 @@ import type {
   YouTubePublishRecord,
 } from '../shared/types';
 import {
+  buildBilingualYouTubeSeo,
   buildEditableCoverSvg,
   formatScheduledPublishIso,
   formatTimecode,
   getIranPeakWindowInfo,
   resolveClipMediaSource,
 } from '../utils/clipMath';
+import { isMediaSourceAllowedForCandidate } from '../utils/diagnostics';
 import {
   clearInMemoryYouTubeToken,
   connectYouTubeWithGoogle,
@@ -52,6 +57,7 @@ import {
   getInMemoryYouTubeToken,
   subscribeYouTubeAuthUser,
 } from '../lib/youtubeAuth';
+import { BilingualSeoPanel } from './BilingualSeoPanel';
 
 interface StepExportProps {
   candidate: ClipCandidate | null;
@@ -71,7 +77,8 @@ interface StepExportProps {
   onRegenerateSocialPack: () => void;
   onLogToPortfolio: (
     platform: 'YouTube Shorts' | 'Instagram Reels' | 'TikTok',
-    publishedUrl?: string
+    publishedUrl?: string,
+    variantLabel?: AbVariantLabel
   ) => void;
   onUpdateJobPublish: (jobId: string, publish: YouTubePublishRecord) => void;
   onBackToHunt: () => void;
@@ -201,8 +208,40 @@ export const StepExport: React.FC<StepExportProps> = ({
   const [scheduleTime, setScheduleTime] = useState('19:30');
   const [publishing, setPublishing] = useState(false);
   const [publishError, setPublishError] = useState<string | null>(null);
+  const [postFirstComment, setPostFirstComment] = useState(true);
+  const [portfolioVariant, setPortfolioVariant] = useState<AbVariantLabel | ''>('A_HOOK');
+  const [seqDownloading, setSeqDownloading] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogAction | null>(null);
   const [iranPeak, setIranPeak] = useState(() => getIranPeakWindowInfo());
+
+  const batchZipDownloadUrl = useMemo(() => {
+    const names = completedJobs
+      .flatMap((j) => [j.outputUrl, j.coverUrl])
+      .filter((u): u is string => Boolean(u))
+      .map((u) => u.split('/').pop()?.split('?')[0] || '')
+      .filter(Boolean);
+    if (names.length === 0) return null;
+    return `/api/exports/bundle?files=${encodeURIComponent(names.join(','))}`;
+  }, [completedJobs]);
+
+  const handleSequentialDownloadAllMp4 = () => {
+    if (completedJobs.length === 0 || seqDownloading) return;
+    setSeqDownloading(true);
+    completedJobs.forEach((job, idx) => {
+      if (!job.outputUrl) return;
+      setTimeout(() => {
+        const a = document.createElement('a');
+        a.href = `${job.outputUrl}?download=1`;
+        a.download = `${job.jobId}_9x16.mp4`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        if (idx === completedJobs.length - 1) {
+          setSeqDownloading(false);
+        }
+      }, idx * 450);
+    });
+  };
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -398,6 +437,12 @@ export const StepExport: React.FC<StepExportProps> = ({
     setPublishError(null);
     try {
       if (confirmDialog.kind === 'upload') {
+        const bilingualPack = seoCandidate ? buildBilingualYouTubeSeo(seoCandidate) : null;
+        const combinedCommentText = bilingualPack
+          ? [bilingualPack.pinnedComment, bilingualPack.pinnedCommentEn]
+              .filter(Boolean)
+              .join('\n\n')
+          : ytComment;
         const res = await fetch('/api/youtube/publish', {
           method: 'POST',
           headers: {
@@ -408,13 +453,17 @@ export const StepExport: React.FC<StepExportProps> = ({
             jobId: confirmDialog.job.jobId,
             outputUrl: confirmDialog.job.outputUrl,
             coverUrl: confirmDialog.job.coverUrl,
-            title: ytTitle,
-            description: `${ytDescription}\n\n${ytHashtags}`,
-            tags: ytTags,
+            title: bilingualPack ? bilingualPack.bilingualCombinedTitle : ytTitle,
+            description: bilingualPack
+              ? bilingualPack.bilingualCombinedDescription
+              : `${ytDescription}\n\n${ytHashtags}`,
+            tags: bilingualPack ? bilingualPack.allTags : ytTags,
             categoryId: seoCandidate.youtubeSeo?.categoryId || '22',
             madeForKids: false,
             privacyStatus: confirmDialog.privacyStatus,
             publishAt: confirmDialog.publishAt,
+            postFirstComment,
+            firstCommentText: postFirstComment ? combinedCommentText : undefined,
           }),
         });
         const data = await res.json();
@@ -428,7 +477,11 @@ export const StepExport: React.FC<StepExportProps> = ({
         }
         const record = data.publish as YouTubePublishRecord;
         onUpdateJobPublish(confirmDialog.job.jobId, record);
-        onLogToPortfolio('YouTube Shorts', record.url);
+        onLogToPortfolio(
+          'YouTube Shorts',
+          record.url,
+          settings.flashForwardHook ? 'A_HOOK' : 'B_ORIGINAL'
+        );
       } else {
         const res = await fetch('/api/youtube/privacy', {
           method: 'PATCH',
@@ -559,18 +612,32 @@ export const StepExport: React.FC<StepExportProps> = ({
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  const activeSourceReady = Boolean(
-    resolveClipMediaSource(
-      candidate.id,
-      recordedSourcesByClipId,
-      mediaSource?.sourceId
-    )
-  );
-  const anyBatchSourceReady = selectedBatchIds.some((id) =>
+  const activeSourceReady =
     Boolean(
-      resolveClipMediaSource(id, recordedSourcesByClipId, mediaSource?.sourceId)
-    )
-  );
+      resolveClipMediaSource(
+        candidate.id,
+        recordedSourcesByClipId,
+        mediaSource?.sourceId
+      )
+    ) &&
+    isMediaSourceAllowedForCandidate({
+      candidate,
+      mediaSource,
+      recordedSourcesByClipId,
+    });
+  const anyBatchSourceReady = selectedBatchIds.some((id) => {
+    const itemCand = allCandidates.find((c) => c.id === id);
+    return (
+      Boolean(
+        resolveClipMediaSource(id, recordedSourcesByClipId, mediaSource?.sourceId)
+      ) &&
+      isMediaSourceAllowedForCandidate({
+        candidate: itemCand,
+        mediaSource,
+        recordedSourcesByClipId,
+      })
+    );
+  });
 
   return (
     <div className="space-y-6 studio-enter">
@@ -964,7 +1031,7 @@ export const StepExport: React.FC<StepExportProps> = ({
               data-testid="final-review-player-section"
               className="rounded-xl border border-emerald-500/35 bg-[#131720] p-5 space-y-5"
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base font-extrabold text-slate-100">
                     بازبینی نهایی با صدا و انتشار مستقیم یوتیوب شورتس
@@ -976,6 +1043,41 @@ export const StepExport: React.FC<StepExportProps> = ({
                 <span className="shrink-0 whitespace-nowrap rounded-md bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-1 text-[11px] font-bold text-emerald-300">
                   {completedJobs.length} ویدیو آماده
                 </span>
+              </div>
+
+              {/* 1-Tap Batch Download All Ready Shorts Bar */}
+              <div
+                data-testid="batch-download-all-bar"
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-emerald-500/30 bg-[#0B0D12] p-3"
+              >
+                <div className="text-xs font-bold text-slate-200">
+                  دانلود سریع همه خروجی‌های آماده ({completedJobs.length} شورتس + کاور)
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {batchZipDownloadUrl && (
+                    <a
+                      href={batchZipDownloadUrl}
+                      download="soheil_shorts_bundle.zip"
+                      data-testid="batch-download-zip-btn"
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-black text-slate-950 hover:bg-emerald-400 transition-colors"
+                    >
+                      <Package className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>دانلود یکجای همه (ZIP)</span>
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="batch-download-mp4-btn"
+                    disabled={seqDownloading}
+                    onClick={handleSequentialDownloadAllMp4}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/15 px-3 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {seqDownloading ? 'در حال شروع دانلودها...' : 'دانلود ترتیبی همه MP4ها'}
+                    </span>
+                  </button>
+                </div>
               </div>
 
               {/* Video List Selector with Paired Thumbnail */}
@@ -1350,6 +1452,31 @@ export const StepExport: React.FC<StepExportProps> = ({
                         </button>
                       )}
                     </div>
+
+                    {activeReviewJob.youtubePublish.firstCommentPosted ? (
+                      <div className="flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] font-bold text-emerald-300">
+                        <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          کامنت اول تعاملی دوزبانه به‌صورت خودکار زیر ویدیو ثبت شد (در استودیو یوتیوب آن را Pin کنید).
+                        </span>
+                      </div>
+                    ) : activeReviewJob.youtubePublish.firstCommentError ? (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                        <span>{activeReviewJob.youtubePublish.firstCommentError}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            copyText(
+                              'first-comment-retry',
+                              activeReviewJob.youtubePublish?.firstCommentText || ytComment
+                            )
+                          }
+                          className="shrink-0 rounded border border-amber-400/50 px-2 py-0.5 font-bold hover:bg-amber-500/20"
+                        >
+                          کپی کامنت
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
                 ) : (
                   <div className="space-y-3 rounded-xl border border-slate-800 bg-[#0B0D12] p-4">
@@ -1459,114 +1586,17 @@ export const StepExport: React.FC<StepExportProps> = ({
           </section>
         </div>
 
-        {/* Column 2: Algorithm-Tuned YouTube Shorts SEO & Audience Targeting */}
-        <section className="lg:col-span-5 studio-card p-5 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-base font-bold text-slate-100">
-              سئوی الگوریتم یوتیوب شورتس و مخاطب هدف
-            </h2>
-            <button
-              type="button"
-              onClick={onRegenerateSocialPack}
-              disabled={generatingSocial}
-              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-semibold text-amber-300 hover:border-amber-500/50 disabled:opacity-50"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{generatingSocial ? 'در حال تولید...' : 'بازتولید سئو'}</span>
-            </button>
-          </div>
-
-          <div className="space-y-3">
-            {/* Title */}
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0B0D12] p-3">
-              <div className="min-w-0">
-                <div className="text-[11px] text-slate-400">عنوان وایرال سئو (#Shorts)</div>
-                <div className="text-xs font-bold text-slate-100 mt-0.5">{ytTitle}</div>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText('yt-title', ytTitle)}
-                aria-label="کپی عنوان یوتیوب شورتس"
-                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded border border-slate-700 text-slate-300 hover:bg-slate-800 shrink-0"
-              >
-                {copiedKey === 'yt-title' ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-
-            {/* Description + Hashtags */}
-            <div className="flex items-start justify-between gap-2 rounded-lg border border-slate-800 bg-[#0B0D12] p-3">
-              <div className="min-w-0 space-y-1.5">
-                <div className="text-[11px] text-slate-400">توضیحات سئو و هشتگ‌های یوتیوب</div>
-                <p className="text-xs leading-relaxed text-slate-200 whitespace-pre-line">
-                  {ytDescription}
-                </p>
-                {!descriptionHasHashtags && (
-                  <p className="text-[11px] text-sky-300">{ytHashtags}</p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  copyText(
-                    'yt-desc',
-                    descriptionHasHashtags ? ytDescription : `${ytDescription}\n\n${ytHashtags}`
-                  )
-                }
-                aria-label="کپی توضیحات یوتیوب"
-                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded border border-slate-700 text-slate-300 hover:bg-slate-800 shrink-0"
-              >
-                {copiedKey === 'yt-desc' ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-
-            {/* Target Audience */}
-            <div className="rounded-lg border border-slate-800 bg-[#0B0D12] p-3 space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-bold text-amber-300">
-                <Users className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>مخاطب هدف پیشنهادی الگوریتم</span>
-              </div>
-              <p className="text-xs text-slate-200 leading-relaxed">{ytAudience}</p>
-              <div className="text-[10px] text-slate-400 pt-1">
-                تنظیم Made For Kids یوتیوب: <strong className="text-emerald-400">خیر (عمومی)</strong>
-              </div>
-            </div>
-
-            {/* Pinned Comment */}
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0B0D12] p-3">
-              <div className="min-w-0">
-                <div className="text-[11px] text-slate-400">کامنت پین‌شده تعاملی</div>
-                <div className="text-xs text-slate-200 mt-0.5">{ytComment}</div>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText('yt-comment', ytComment)}
-                aria-label="کپی کامنت پین یوتیوب"
-                className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded border border-slate-700 text-slate-300 hover:bg-slate-800 shrink-0"
-              >
-                {copiedKey === 'yt-comment' ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-
-            <div className="text-[11px] text-slate-400 leading-relaxed">
-              <span className="font-semibold text-slate-300">تگ‌های جستجو: </span>
-              {ytTags.join('، ')}
-            </div>
-          </div>
+        {/* Column 2: Bilingual (FA + EN) Algorithm-Tuned YouTube Shorts SEO */}
+        <div className="lg:col-span-5 space-y-4">
+          <BilingualSeoPanel
+            candidate={seoCandidate}
+            settings={settings}
+            generatingSocial={generatingSocial}
+            onRegenerateSocialPack={onRegenerateSocialPack}
+          />
 
           {/* Collapsible Instagram Reels & Portfolio Tracker */}
-          <div className="border-t border-slate-800/80 pt-3 space-y-3">
+          <section className="studio-card p-4 space-y-3">
             <button
               type="button"
               onClick={() => setShowInstagramSection((v) => !v)}
@@ -1608,9 +1638,21 @@ export const StepExport: React.FC<StepExportProps> = ({
                 </div>
 
                 <div className="space-y-2">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-400">
-                    <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>ثبت در تاریخچه کلیپر</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-400">
+                      <Trophy className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>ثبت در تاریخچه کلیپر</span>
+                    </div>
+                    <select
+                      value={portfolioVariant}
+                      onChange={(e) => setPortfolioVariant(e.target.value as AbVariantLabel | '')}
+                      aria-label="نوع تست A/B برای ثبت در پورتفولیو"
+                      className="rounded border border-slate-700 bg-[#0B0D12] px-2 py-1 text-[11px] text-slate-200"
+                    >
+                      <option value="A_HOOK">نسخه A (قلاب Flash-Forward)</option>
+                      <option value="B_ORIGINAL">نسخه B (اصلی بدون پرش)</option>
+                      <option value="">بدون برچسب A/B</option>
+                    </select>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     {(['YouTube Shorts', 'Instagram Reels', 'TikTok'] as const).map((plat) => (
@@ -1618,7 +1660,7 @@ export const StepExport: React.FC<StepExportProps> = ({
                         key={plat}
                         type="button"
                         onClick={() => {
-                          onLogToPortfolio(plat);
+                          onLogToPortfolio(plat, undefined, portfolioVariant || undefined);
                           setLoggedMsg(`کلیپ برای ${plat} ثبت شد.`);
                         }}
                         className="min-h-[36px] rounded-lg border border-slate-700 bg-slate-900 px-3 py-1 text-xs font-semibold text-slate-200 hover:border-emerald-500/50"
@@ -1631,8 +1673,8 @@ export const StepExport: React.FC<StepExportProps> = ({
                 </div>
               </div>
             )}
-          </div>
-        </section>
+          </section>
+        </div>
       </div>
 
       {/* Explicit Confirmation Modal before uploading or changing YouTube privacy */}
@@ -1656,7 +1698,7 @@ export const StepExport: React.FC<StepExportProps> = ({
               </div>
               <div>
                 <strong className="text-slate-100">عنوان: </strong>
-                {ytTitle}
+                {seoCandidate ? buildBilingualYouTubeSeo(seoCandidate).bilingualCombinedTitle : ytTitle}
               </div>
               <div>
                 <strong className="text-slate-100">وضعیت انتشار: </strong>
@@ -1675,6 +1717,26 @@ export const StepExport: React.FC<StepExportProps> = ({
                     : 'غیرفهرست (Unlisted)'}
               </div>
             </div>
+
+            {confirmDialog.kind === 'upload' && (
+              <label className="flex items-start gap-2.5 rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="youtube-first-comment-checkbox"
+                  checked={postFirstComment}
+                  onChange={(e) => setPostFirstComment(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-emerald-500 shrink-0"
+                />
+                <div className="text-xs leading-relaxed">
+                  <div className="font-bold text-emerald-300">
+                    ثبت خودکار کامنت اول تعاملی دوزبانه زیر ویدیو
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    بلافاصله پس از آپلود (در حالت عمومی یا غیرفهرست) اولین کامنت نظرسنجی برای جذب تعامل ارسال می‌شود.
+                  </div>
+                </div>
+              </label>
+            )}
 
             <div className="flex items-center justify-end gap-2.5">
               <button

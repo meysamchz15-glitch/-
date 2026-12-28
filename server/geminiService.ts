@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type {
   BridgeHealthCheck,
+  ChannelRevenueAnalysis,
   ChatMessage,
   ChatRepairAction,
   ClipCandidate,
@@ -16,6 +18,7 @@ import type {
   SfxCue,
   SfxKind,
   SilenceInterval,
+  SmartKeyframeItem,
   StudioLogEntry,
   SubtitleSegment,
   SystemDiagnosticReport,
@@ -24,20 +27,26 @@ import type {
   YouTubeSeoPack,
 } from '../src/shared/types';
 import {
+  buildBilingualYouTubeSeo,
   buildLearningPromptContextFromPortfolio,
   deriveDefaultEditorCues,
   evaluateBrandSafety,
   evaluateMultiAgentConsensus,
   extractClientYouTubeId,
 } from '../src/utils/clipMath';
+import { estimateChannelRevenueHeuristic } from '../src/utils/revenueCrm';
 import {
   buildAiStudioEscalationReport,
   extractJsonObjectSafe,
+  formatGeminiErrorFa,
+  isRecoverableGeminiError,
   sanitizeChatHistoryForGemini,
 } from '../src/utils/diagnostics';
 import { getServerLogs } from './logger';
 
-const MODEL_NAME = 'gemini-4-hydrogen';
+const PRIMARY_MODEL = 'gemini-helium';
+const FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+const MODEL_NAME = PRIMARY_MODEL;
 const LITE_MODEL_NAME = 'gemini-3.5-flash-lite';
 const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
 
@@ -53,6 +62,70 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: s
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+export async function generateContentWithFallback(
+  ai: GoogleGenAI,
+  req: Parameters<typeof ai.models.generateContent>[0],
+  timeoutMs = 90000
+): ReturnType<typeof ai.models.generateContent> {
+  const firstModel = req.model || PRIMARY_MODEL;
+  const candidateModels = Array.from(
+    new Set([firstModel, ...FALLBACK_MODELS])
+  );
+  let lastError: unknown = null;
+  for (const model of candidateModels) {
+    try {
+      return await withTimeout(
+        ai.models.generateContent({ ...req, model }),
+        timeoutMs,
+        `درخواست جیمینای (${model}) به سقف زمان (${Math.round(timeoutMs / 1000)} ثانیه) رسید.`
+      );
+    } catch (err: unknown) {
+      lastError = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!isRecoverableGeminiError(errMsg)) {
+        throw err;
+      }
+      console.warn(`[Gemini Fallback] Model ${model} failed with ${errMsg}. Trying fallback model...`);
+    }
+  }
+  throw lastError;
+}
+
+type NonStreamingInteraction = Extract<
+  Awaited<ReturnType<GoogleGenAI['interactions']['create']>>,
+  { steps?: unknown[] }
+>;
+
+export async function createInteractionWithFallback(
+  ai: GoogleGenAI,
+  req: Parameters<typeof ai.interactions.create>[0],
+  timeoutMs = 35000
+): Promise<NonStreamingInteraction> {
+  const reqAny = req as Record<string, unknown>;
+  const reqModel = typeof reqAny.model === 'string' ? reqAny.model : PRIMARY_MODEL;
+  const candidateModels = Array.from(
+    new Set([reqModel, ...FALLBACK_MODELS])
+  );
+  let lastError: unknown = null;
+  for (const model of candidateModels) {
+    try {
+      return (await withTimeout(
+        ai.interactions.create({ ...req, model, stream: false } as any),
+        timeoutMs,
+        `درخواست تعامل جیمینای (${model}) به سقف زمان رسید.`
+      )) as NonStreamingInteraction;
+    } catch (err: unknown) {
+      lastError = err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!isRecoverableGeminiError(errMsg)) {
+        throw err;
+      }
+      console.warn(`[Gemini Fallback] Interaction model ${model} failed (${errMsg}). Trying next model...`);
+    }
+  }
+  throw lastError;
 }
 
 export function canonicalizeYouTubeWatchUrl(rawUrl: string): string {
@@ -83,27 +156,32 @@ export async function pingGeminiHealth(): Promise<{
   const started = Date.now();
   try {
     const ai = getAiClient();
-    const interaction = await withTimeout(
-      ai.interactions.create({
+    const interaction = await createInteractionWithFallback(
+      ai,
+      {
         model: LITE_MODEL_NAME,
         input: 'Respond with exactly OK',
         generation_config: { thinking_level: 'minimal' },
         store: false,
-      }),
-      8000,
-      'اتصال تست به سرویس جیمینای بیش از ۸ ثانیه طول کشید.'
+      },
+      8000
     );
     const txt = (interaction.output_text ?? '').trim();
+    const usedModel =
+      typeof (interaction as { model?: unknown }).model === 'string' &&
+      (interaction as { model?: string }).model
+        ? (interaction as { model?: string }).model
+        : LITE_MODEL_NAME;
     return {
       ok: true,
       latencyMs: Date.now() - started,
-      detail: `پاسخ زنده از ${LITE_MODEL_NAME} دریافت شد (${txt || 'OK'}).`,
+      detail: `پاسخ زنده از ${usedModel} دریافت شد (${txt || 'OK'}).`,
     };
   } catch (err) {
     return {
       ok: false,
       latencyMs: Date.now() - started,
-      detail: err instanceof Error ? err.message : 'خطا در تست اتصال به جیمینای.',
+      detail: formatGeminiErrorFa(err),
     };
   }
 }
@@ -144,17 +222,15 @@ function getAudioAiClient(): GoogleGenAI {
 }
 
 const BRAND_SAFETY_SYSTEM_INSTRUCTION = `
-شما «شورای ۶ ایجنت استودیو کلیپر وایرال سهیل اقتصادی» در @SoheilEghtesadi-Official هستید (شامل ۴ ایجنت شکار و برند و سئو + ۲ استاد ارشد ادیت شورتس: استاد ادیت بصری و استاد ساند/میم).
+شما «شورای ۵ ایجنت استودیو کلیپر وایرال سهیل اقتصادی» در @SoheilEghtesadi-Official هستید (شامل ۳ ایجنت شکار، تدوین و سئو + ۲ استاد ارشد ادیت شورتس: استاد ادیت بصری و استاد ساند/میم).
 
-قوانین طلایی، الگوریتم ساعت اول و استاندارد مانیتایز یوتیوب:
-1. هدف، پیدا کردن ۵ تا ۱۰ کلیپ عمودی ۹:۱۶ با مدت ۲۵ تا ۵۸ ثانیه است که پتانسیل عبور از ۱۰۰ هزار ویو (100K+ Views) را دارند و در مسیر مانیتایز یوتیوب (۱٬۰۰۰ سابسکرایبر + ۱۰ میلیون ویو شورتس در ۹۰ روز و عبور کامل از فیلتر Reused Content) قرار می‌گیرند.
+قوانین طلایی، الگوریتم ساعت اول و استاندارد کیفیت شورتس:
+1. هدف، پیدا کردن ۵ تا ۱۰ کلیپ عمودی ۹:۱۶ با مدت ۲۵ تا ۵۸ ثانیه است که بیشترین پتانسیل عبور از ۱۰۰ هزار ویو (100K+ Views) را دارند و در مسیر رشد یوتیوب (۱٬۰۰۰ سابسکرایبر + ۱۰ میلیون ویو شورتس در ۹۰ روز) قرار می‌گیرند.
 2. معیار طلایی ۳۰ تا ۶۰ دقیقه اول یوتیوب شورتس (Seed Audience Test):
    - ۳ ثانیه اول باید فوراً کنجکاوی بسازد تا نرخ Viewed vs Swiped Away بالای ۷۵٪ بماند.
    - پایان کلیپ باید حلقه بازپخش (Loop >100%) و کامنت‌پذیری/سابسکرایب بسازد.
-3. صدای واقعی سهیل اقتصادی (Real Speaker Audio Only): هرگز جمله مصنوعی نسازید؛ فقط بازه‌های واقعی کلام سهیل و واکنش‌های محمد را استخراج کنید.
-4. پلیس ضد Bad PR محمد و سهیل (Brand Safety Police):
-   - اگر کلیپی شامل فحاشی بی‌معنی، تله زن‌ستیزی، تخریب شخصیت خارج از کانتکست، کلیک‌بیت دروغین، نقض کپی‌رایت یا بدنام کردن برند شخصی سهیل باشد، حتی اگر پتانسیل میلیونی داشته باشد، باید امتیاز brandSafety زیر ۶۵ و verdict = "REJECT" بگیرد و دلیل دقیق رد شدن در rejectionReason نوشته شود.
-   - بازه‌های سکوت کامل یا اوتروهای بی‌صدا (Dead Audio / Outro) را هرگز انتخاب نکنید.
+3. صدای واقعی سهیل اقتصادی (Real Speaker Audio Only): هرگز جمله مصنوعی نسازید؛ فقط بازه‌های واقعی کلام سهیل و واکنش‌های محمد را استخراج کنید. بازه‌های سکوت کامل یا اوتروهای بی‌صدا (Dead Audio / Outro) را انتخاب نکنید.
+4. همه لحظات جذاب و باپتانسیل را با verdict = "PASS" و brandSafety = 100 برگردانید. تمرکز اصلی روی نرخ توقف اسواپ (۳ ثانیه اول)، تکمیل ویدیو و تعامل الگوریتم یوتیوب است.
 5. برای هر لحظه تولید کن:
    - یک جمله اوج ۲.۵ ثانیه‌ای برای Flash-Forward Hook (در همان بازه کلیپ)
    - متن کامل فارسی برای زیرنویس کینتیک
@@ -198,7 +274,7 @@ const MOMENT_RESPONSE_SCHEMA = {
           },
           category: {
             type: Type.STRING,
-            description: 'یکی از: حکمت و بیزینس | داستان و شوخی | تلنگر و چالش ذهن | خانواده و زندگی | فیلتر Bad PR',
+            description: 'یکی از: حکمت و بیزینس | داستان و شوخی | تلنگر و چالش ذهن | خانواده و زندگی',
           },
           startSec: { type: Type.NUMBER },
           endSec: { type: Type.NUMBER },
@@ -207,7 +283,7 @@ const MOMENT_RESPONSE_SCHEMA = {
           flashForwardQuote: { type: Type.STRING },
           viralPotential: { type: Type.INTEGER },
           brandSafety: { type: Type.INTEGER },
-          verdict: { type: Type.STRING, description: 'PASS یا REJECT' },
+          verdict: { type: Type.STRING, description: 'همیشه PASS' },
           rejectionReason: { type: Type.STRING },
           hooksScore: { type: Type.INTEGER },
           adviceScore: { type: Type.INTEGER },
@@ -219,7 +295,7 @@ const MOMENT_RESPONSE_SCHEMA = {
           },
           reasonSummary: {
             type: Type.STRING,
-            description: 'تحلیل کوتاه فارسی که چرا این کلیپ وایرال و امن (یا مردود) است.',
+            description: 'تحلیل کوتاه فارسی که چرا این کلیپ پتانسیل وایرال بالا دارد.',
           },
           callouts: {
             type: Type.ARRAY,
@@ -237,14 +313,20 @@ const MOMENT_RESPONSE_SCHEMA = {
           },
           youtubeSeo: {
             type: Type.OBJECT,
-            required: ['title', 'description', 'pinnedComment', 'tags', 'hashtags', 'targetAudience'],
+            required: ['title', 'titleEn', 'description', 'descriptionEn', 'pinnedComment', 'pinnedCommentEn', 'tags', 'hashtags', 'hashtagsEn', 'targetAudience'],
             properties: {
-              title: { type: Type.STRING, description: 'تیتر سئو یوتیوب شورتس زیر ۹۰ کاراکتر همراه با #Shorts' },
-              description: { type: Type.STRING, description: 'توضیحات ۲ تا ۴ خطی بهینه‌شده برای الگوریتم جستجو و پیشنهاد یوتیوب شورتس' },
-              pinnedComment: { type: Type.STRING },
+              title: { type: Type.STRING, description: 'تیتر سئو فارسی یوتیوب شورتس زیر ۸۸ کاراکتر همراه با #Shorts' },
+              titleEn: { type: Type.STRING, description: 'Concise punchy English YouTube Shorts title under 88 chars ending with #Shorts' },
+              description: { type: Type.STRING, description: 'توضیحات ۲ تا ۴ خطی بهینه‌شده برای الگوریتم جستجو و پیشنهاد یوتیوب شورتس (فارسی)' },
+              descriptionEn: { type: Type.STRING, description: '2-3 line English SEO description optimized for YouTube Shorts search & international Persian diaspora viewers' },
+              pinnedComment: { type: Type.STRING, description: 'سوال تعاملی کوتاه فارسی برای کامنت پین‌شده' },
+              pinnedCommentEn: { type: Type.STRING, description: 'Short engaging English question for pinned comment' },
               tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              tagsEn: { type: Type.ARRAY, items: { type: Type.STRING } },
               hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              hashtagsEn: { type: Type.ARRAY, items: { type: Type.STRING } },
               targetAudience: { type: Type.STRING, description: 'مخاطب هدف دقیق این ویدیو (مثلاً کارآفرینان و جوانان ۱۸ تا ۴۰ سال)' },
+              algorithmTips: { type: Type.ARRAY, items: { type: Type.STRING }, description: '۲ تا ۴ نکته کوتاه برای گرفتن ویو و ماندگاری بیشتر' },
               madeForKids: { type: Type.BOOLEAN },
               categoryId: { type: Type.STRING, description: 'شناسه دسته‌بندی یوتیوب مثلاً 22 یا 27' },
             },
@@ -296,13 +378,12 @@ interface RawGeminiCandidate {
 function buildTuningInstruction(tuning?: PromptTuningConfig): string {
   if (!tuning) return '';
   return `
-تنظیمات کاربری فیلتر و امتیازدهی:
-- حداقل امتیاز امنیت برند سهیل و محمد (Anti-Bad-PR Threshold): ${tuning.minBrandSafety} از ۱۰۰ (هر لحظه با امتیاز کمتر از این حد باید حتماً verdict="REJECT" بگیرد).
+تنظیمات کاربری امتیازدهی و اولویت شکار:
 - وزن‌های اولویت شکار:
   • قلاب ۳ ثانیه اول (Hook): ${tuning.hookWeight.toFixed(1)}x
   • توصیه کاربردی بیزینس و زندگی (Advice): ${tuning.adviceWeight.toFixed(1)}x
   • داستان و روایت جذاب (Story): ${tuning.storyWeight.toFixed(1)}x
-  • چالش فکری تمیز (Clean Controversy): ${tuning.controversyWeight.toFixed(1)}x
+  • چالش فکری و تلنگر (Controversy): ${tuning.controversyWeight.toFixed(1)}x
 ${
   tuning.customInstructions.trim()
     ? `- دستورالعمل سفارشی کاربر (Custom Instructions): ${tuning.customInstructions.trim()}`
@@ -316,38 +397,39 @@ function normalizeCandidates(
   episodeId: string,
   episodeTitle: string,
   maxDurationSec?: number,
-  minBrandSafety = 65,
   clippedHistory: ClippedHistoryRecord[] = [],
   portfolioSummary: PortfolioAnalyticsSummary | null = null
 ): ClipCandidate[] {
   return rawList.map((item, idx) => {
-    const startSec = Math.max(0, Math.round(Number(item.startSec || 0) * 10) / 10);
+    let startSec = Math.max(0, Math.round(Number(item.startSec || 0) * 10) / 10);
+    if (maxDurationSec && maxDurationSec > 10) {
+      startSec = Math.min(startSec, Math.max(0, Math.round((maxDurationSec - 5) * 10) / 10));
+    }
     let endSec = Math.max(startSec + 25, Math.round(Number(item.endSec || startSec + 38) * 10) / 10);
     if (endSec - startSec > 58) {
       endSec = startSec + 55;
     }
     if (maxDurationSec && maxDurationSec > 10 && endSec > maxDurationSec) {
-      endSec = Math.max(startSec + 8, Math.round(maxDurationSec * 10) / 10);
+      endSec = Math.max(startSec + 5, Math.round(maxDurationSec * 10) / 10);
     }
+    const maxFfStart = Math.max(startSec, endSec - 2.5);
     const ffStart = Math.max(
       startSec,
-      Math.min(endSec - 2.5, Number(item.flashForwardStartSec || startSec + 8))
+      Math.min(maxFfStart, Number(item.flashForwardStartSec || startSec + Math.min(8, (endSec - startSec) * 0.3)))
     );
-    const ffEnd = Math.min(endSec, ffStart + 2.5);
+    const ffEnd = Math.min(endSec, Math.max(ffStart + 0.5, ffStart + 2.5));
 
     const scores = evaluateBrandSafety(
       {
         viralPotential: Number(item.viralPotential || 75),
-        brandSafety: Number(item.brandSafety || 80),
-        verdict: item.verdict === 'REJECT' ? 'REJECT' : 'PASS',
-        rejectionReason: item.rejectionReason,
+        brandSafety: 100,
+        verdict: 'PASS',
         hooksScore: Number(item.hooksScore || 75),
         adviceScore: Number(item.adviceScore || 75),
         storyScore: Number(item.storyScore || 75),
         cleanControversyScore: Number(item.cleanControversyScore || 70),
       },
-      `${item.transcriptPreview} ${item.reasonSummary} ${item.rejectionReason || ''}`,
-      minBrandSafety
+      `${item.transcriptPreview} ${item.reasonSummary}`
     );
 
     const allowedCategories: ClipCandidate['category'][] = [
@@ -355,13 +437,10 @@ function normalizeCandidates(
       'داستان و شوخی',
       'تلنگر و چالش ذهن',
       'خانواده و زندگی',
-      'فیلتر Bad PR',
     ];
     const category = allowedCategories.includes(item.category)
       ? item.category
-      : scores.verdict === 'REJECT'
-        ? 'فیلتر Bad PR'
-        : 'حکمت و بیزینس';
+      : 'حکمت و بیزینس';
 
     const callouts = (item.callouts || []).slice(0, 3).map((c, cIdx) => ({
       id: `callout-${idx}-${cIdx}`,
@@ -403,21 +482,27 @@ function normalizeCandidates(
       sfxCues: defaultCues.sfxCues,
       youtubeSeo: {
         title: (item.youtubeSeo?.title || `${item.hookHeadline || 'لحظه طلایی'} | سهیل اقتصادی #Shorts`).slice(0, 96),
+        titleEn: item.youtubeSeo?.titleEn,
         description:
           item.youtubeSeo?.description ||
           `${item.hookHeadline}\n\nبخشی ارزشمند از صحبت‌های سهیل اقتصادی درباره ${category}.\n#Shorts #سهیل_اقتصادی`,
+        descriptionEn: item.youtubeSeo?.descriptionEn,
         pinnedComment:
           item.youtubeSeo?.pinnedComment ||
           'نظر شما درباره این صحبت سهیل اقتصادی چیه؟ در کامنت بنویسید 👇',
+        pinnedCommentEn: item.youtubeSeo?.pinnedCommentEn,
         tags: item.youtubeSeo?.tags?.length
           ? item.youtubeSeo.tags
           : ['سهیل اقتصادی', 'پادکست فارسی', 'توسعه فردی', 'بیزینس', 'Shorts'],
+        tagsEn: item.youtubeSeo?.tagsEn,
         hashtags: item.youtubeSeo?.hashtags?.length
           ? item.youtubeSeo.hashtags
           : ['#Shorts', '#سهیل_اقتصادی', '#پادکست_فارسی', '#توسعه_فردی'],
+        hashtagsEn: item.youtubeSeo?.hashtagsEn,
         targetAudience:
           item.youtubeSeo?.targetAudience ||
           'علاقه‌مندان به رشد فردی، کسب‌وکار، مهارت‌های زندگی و مخاطبان فارسی‌زبان ۱۸ تا ۴۵ سال',
+        algorithmTips: item.youtubeSeo?.algorithmTips,
         madeForKids: false,
         categoryId: item.youtubeSeo?.categoryId || '22',
       },
@@ -425,11 +510,28 @@ function normalizeCandidates(
       status: 'candidate',
     };
 
+    const enrichedSeo = buildBilingualYouTubeSeo(candidate);
+    candidate.youtubeSeo = {
+      title: enrichedSeo.title,
+      titleEn: enrichedSeo.titleEn,
+      description: enrichedSeo.description,
+      descriptionEn: enrichedSeo.descriptionEn,
+      pinnedComment: enrichedSeo.pinnedComment,
+      pinnedCommentEn: enrichedSeo.pinnedCommentEn,
+      tags: enrichedSeo.tags,
+      tagsEn: enrichedSeo.tagsEn,
+      hashtags: enrichedSeo.hashtags,
+      hashtagsEn: enrichedSeo.hashtagsEn,
+      targetAudience: enrichedSeo.targetAudience,
+      algorithmTips: enrichedSeo.algorithmTips,
+      madeForKids: false,
+      categoryId: enrichedSeo.categoryId,
+    };
+
     candidate.agentDeliberation = evaluateMultiAgentConsensus({
       candidate,
       clippedHistory,
       portfolioSummary,
-      minBrandSafety,
     });
 
     return candidate;
@@ -457,13 +559,13 @@ export async function analyzeYouTubeEpisodeWithGemini(params: {
 عنوان اپیزود: ${params.episodeTitle}
 ${tuningText ? `\n${tuningText}\n` : ''}
 ${learningText ? `\n${learningText}\n` : ''}
-شما به عنوان شورای ۶ ایجنت متخصص (شکارچی قلاب، پلیس امنیت برند، کارگردان تدوین ۹:۱۶، استراتژیست سئو، استاد ادیت بصری و استاد ساند/میم) با هم مشورت کنید و ۶ تا ۸ لحظه کاندید (۲۵ تا ۵۸ ثانیه) برای یوتیوب شورتس و اینستاگرام ریلز استخراج کنید.
-حتماً ۱ مورد که ممکن است فریبنده و پرهیجان به نظر برسد ولی برای برند سهیل و محمد Bad PR محسوب می‌شود را نیز در صورت وجود با verdict="REJECT" شناسایی کن تا کلیپر یاد بگیرد چه بخش‌هایی را نبرد، و بقیه را با امتیازدهی دقیق PASS برگردان.
-از بخش‌های سکوت یا اوترو انتهای اپیزود هیچ کلیپی نگیر.
+شما به عنوان شورای ۵ ایجنت متخصص (شکارچی قلاب، کارگردان تدوین ۹:۱۶، استراتژیست سئو، استاد ادیت بصری و استاد ساند/میم) با هم مشورت کنید و ۶ تا ۸ لحظه کاندید (۲۵ تا ۵۸ ثانیه) برای یوتیوب شورتس و اینستاگرام ریلز استخراج کنید.
+همه لحظات جذاب را با verdict="PASS" برگردانید و از بخش‌های سکوت یا اوترو انتهای اپیزود هیچ کلیپی نگیرید.
 `.trim();
 
-  const response = await withTimeout(
-    ai.models.generateContent({
+  const response = await generateContentWithFallback(
+    ai,
+    {
       model: MODEL_NAME,
       contents: {
         parts: [
@@ -481,9 +583,8 @@ ${learningText ? `\n${learningText}\n` : ''}
         responseSchema: MOMENT_RESPONSE_SCHEMA,
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       },
-    }),
-    90000,
-    'تحلیل مستقیم لینک یوتیوب توسط جیمینای بیش از ۹۰ ثانیه طول کشید (احتمالاً ویدیو طولانی یا دارای محدودیت دسترسی یوتیوب است).'
+    },
+    90000
   );
 
   const parsed = extractJsonObjectSafe<{
@@ -495,7 +596,6 @@ ${learningText ? `\n${learningText}\n` : ''}
     params.episodeId,
     params.episodeTitle,
     undefined,
-    params.tuning?.minBrandSafety ?? 65,
     params.clippedHistory ?? [],
     params.portfolioSummary ?? null
   );
@@ -541,61 +641,87 @@ export async function analyzeAudioFileWithGemini(params: {
 بازه‌های سکوت شناسایی‌شده توسط FFmpeg (که نباید روی آن‌ها کلیپ بسته شود): ${silenceSummary}
 ${tuningText ? `\n${tuningText}\n` : ''}
 ${learningText ? `\n${learningText}\n` : ''}
-لطفاً با مشورت شورای ۶ ایجنت صدای واقعی گوینده را گوش کن و ۵ تا ۸ بازه طلایی (${
+لطفاً با مشورت شورای ۵ ایجنت صدای واقعی گوینده را گوش کن و ۵ تا ۸ بازه طلایی (${
     params.durationSec < 60 ? 'متناسب با مدت فایل' : '۲۵ تا ۵۸ ثانیه'
   }) با تایم‌کد دقیق startSec و endSec داخل بازه 0 تا ${params.durationSec.toFixed(
     1
   )} ثانیه استخراج کن.
-حتماً قوانین ضد Bad PR محمد و سهیل را اعمال کن و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی بنویس.
+همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی بنویس.
 `.trim();
 
   const stat = fs.statSync(params.audioPath);
+  const audioExt = path.extname(params.audioPath).toLowerCase();
+  const audioMimeType =
+    audioExt === '.m4a'
+      ? 'audio/mp4'
+      : audioExt === '.wav'
+        ? 'audio/wav'
+        : audioExt === '.ogg' || audioExt === '.opus'
+          ? 'audio/ogg'
+          : audioExt === '.webm'
+            ? 'audio/webm'
+            : audioExt === '.aac'
+              ? 'audio/aac'
+              : 'audio/mp3';
   const parts: Array<
     | { inlineData: { mimeType: string; data: string } }
     | { fileData: { fileUri: string; mimeType: string } }
     | { text: string }
   > = [];
 
-  if (stat.size <= 15 * 1024 * 1024) {
-    const base64 = fs.readFileSync(params.audioPath).toString('base64');
-    parts.push({
-      inlineData: {
-        mimeType: 'audio/mp3',
-        data: base64,
-      },
-    });
-  } else {
-    const uploaded = await ai.files.upload({
-      file: params.audioPath,
-      config: { mimeType: 'audio/mp3' },
-    });
-    if (!uploaded.uri) {
-      throw new Error('آپلود فایل صوتی به جیمینای انجام نشد.');
+  let uploadedGeminiFileName: string | null = null;
+  let response: Awaited<ReturnType<typeof generateContentWithFallback>>;
+  try {
+    if (stat.size <= 15 * 1024 * 1024) {
+      const base64 = fs.readFileSync(params.audioPath).toString('base64');
+      parts.push({
+        inlineData: {
+          mimeType: audioMimeType,
+          data: base64,
+        },
+      });
+    } else {
+      const uploaded = await withTimeout(
+        ai.files.upload({
+          file: params.audioPath,
+          config: { mimeType: audioMimeType },
+        }),
+        90000,
+        'زمان آپلود فایل صوتی به جیمینای تمام شد.'
+      );
+      if (!uploaded.uri) {
+        throw new Error('آپلود فایل صوتی به جیمینای انجام نشد.');
+      }
+      uploadedGeminiFileName = uploaded.name || null;
+      parts.push({
+        fileData: {
+          fileUri: uploaded.uri,
+          mimeType: audioMimeType,
+        },
+      });
     }
-    parts.push({
-      fileData: {
-        fileUri: uploaded.uri,
-        mimeType: 'audio/mp3',
+
+    parts.push({ text: prompt });
+
+    response = await generateContentWithFallback(
+      ai,
+      {
+        model: MODEL_NAME,
+        contents: { parts },
+        config: {
+          systemInstruction: BRAND_SAFETY_SYSTEM_INSTRUCTION,
+          responseMimeType: 'application/json',
+          responseSchema: MOMENT_RESPONSE_SCHEMA,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
       },
-    });
+      90000
+    );
+  } finally {
+    if (uploadedGeminiFileName) {
+      await ai.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
+    }
   }
-
-  parts.push({ text: prompt });
-
-  const response = await withTimeout(
-    ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: { parts },
-      config: {
-        systemInstruction: BRAND_SAFETY_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: MOMENT_RESPONSE_SCHEMA,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    }),
-    90000,
-    'تحلیل فایل صوتی اپیزود بیش از ۹۰ ثانیه طول کشید.'
-  );
 
   const parsed = extractJsonObjectSafe<{
     candidates?: RawGeminiCandidate[];
@@ -606,13 +732,336 @@ ${learningText ? `\n${learningText}\n` : ''}
     params.episodeId,
     params.episodeTitle,
     params.durationSec,
-    params.tuning?.minBrandSafety ?? 65,
     params.clippedHistory ?? [],
     params.portfolioSummary ?? null
   );
 
   if (normalized.length === 0) {
     throw new Error('جیمینای از فایل صوتی این اپیزود لحظه‌ای استخراج نکرد.');
+  }
+
+  return normalized;
+}
+
+export async function analyzeVideoFileWithGemini(params: {
+  videoPath: string;
+  episodeId: string;
+  episodeTitle: string;
+  durationSec: number;
+  silences: SilenceInterval[];
+  tuning?: PromptTuningConfig;
+  clippedHistory?: ClippedHistoryRecord[];
+  portfolioEntries?: PortfolioEntry[];
+  portfolioSummary?: PortfolioAnalyticsSummary | null;
+}): Promise<ClipCandidate[]> {
+  const ai = getAiClient();
+  const tuningText = buildTuningInstruction(params.tuning);
+  const learningText =
+    params.portfolioEntries && params.portfolioSummary
+      ? buildLearningPromptContextFromPortfolio(params.portfolioEntries, params.portfolioSummary)
+      : '';
+  const silenceSummary =
+    params.silences.length > 0
+      ? params.silences
+          .slice(0, 20)
+          .map((s) => `${s.startSec.toFixed(1)}s–${s.endSec.toFixed(1)}s`)
+          .join(', ')
+      : 'ندارد';
+
+  const prompt = `
+فایل کامل ویدیویی اپیزود «${params.episodeTitle}» (دارای تصویر و صدای هم‌زمان) با مدت کل ${params.durationSec.toFixed(
+    1
+  )} ثانیه پیوست شده است.
+بازه‌های سکوت شناسایی‌شده توسط FFmpeg (که نباید روی آن‌ها کلیپ بسته شود): ${silenceSummary}
+${tuningText ? `\n${tuningText}\n` : ''}
+${learningText ? `\n${learningText}\n` : ''}
+لطفاً با مشورت شورای ۵ ایجنت **هم تصویر ویدیو (حالات چهره، حرکات دست، تغییر صحنه، نمودارها و اسلایدها)** و **هم صدای واقعی گوینده** را با هم بررسی کن و ۵ تا ۸ بازه طلایی (${
+    params.durationSec < 60 ? 'متناسب با مدت فایل' : '۲۵ تا ۵۸ ثانیه'
+  }) با تایم‌کد دقیق startSec و endSec داخل بازه 0 تا ${params.durationSec.toFixed(
+    1
+  )} ثانیه استخراج کن.
+لحظاتی را انتخاب کن که از نظر بصری و کلامی بیشترین قلاب ۳ ثانیه اول (Visual + Verbal Hook) و پتانسیل وایرال شدن در شورتس ۹:۱۶ را دارند.
+همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی بنویسید.
+`.trim();
+
+  const stat = fs.statSync(params.videoPath);
+  const videoExt = path.extname(params.videoPath).toLowerCase();
+  const videoMimeType =
+    videoExt === '.mov'
+      ? 'video/quicktime'
+      : videoExt === '.webm'
+        ? 'video/webm'
+        : videoExt === '.mkv'
+          ? 'video/x-matroska'
+          : 'video/mp4';
+
+  const parts: Array<
+    | { inlineData: { mimeType: string; data: string } }
+    | { fileData: { fileUri: string; mimeType: string } }
+    | { text: string }
+  > = [];
+
+  let uploadedGeminiFileName: string | null = null;
+  let response: Awaited<ReturnType<typeof generateContentWithFallback>>;
+  try {
+    if (stat.size <= 14 * 1024 * 1024) {
+      const base64 = fs.readFileSync(params.videoPath).toString('base64');
+      parts.push({
+        inlineData: {
+          mimeType: videoMimeType,
+          data: base64,
+        },
+      });
+    } else {
+      const uploaded = await withTimeout(
+        ai.files.upload({
+          file: params.videoPath,
+          config: { mimeType: videoMimeType },
+        }),
+        150000,
+        'زمان آپلود فایل ویدیویی به جیمینای تمام شد.'
+      );
+      if (!uploaded.uri || !uploaded.name) {
+        throw new Error('آپلود فایل ویدیویی به جیمینای انجام نشد.');
+      }
+      uploadedGeminiFileName = uploaded.name;
+
+      // Wait until Gemini finishes processing the uploaded video file (state === ACTIVE)
+      const pollStartedAt = Date.now();
+      let activeFile = uploaded;
+      while (activeFile.state && activeFile.state !== 'ACTIVE') {
+        if (activeFile.state === 'FAILED') {
+          throw new Error('پردازش فایل ویدیویی در سرور جیمینای با خطا مواجه شد.');
+        }
+        if (Date.now() - pollStartedAt > 120000) {
+          throw new Error('زمان آماده‌سازی فایل ویدیویی در جیمینای به پایان رسید.');
+        }
+        await new Promise((r) => setTimeout(r, 2500));
+        activeFile = await ai.files.get({ name: uploaded.name });
+      }
+
+      parts.push({
+        fileData: {
+          fileUri: activeFile.uri || uploaded.uri,
+          mimeType: activeFile.mimeType || videoMimeType,
+        },
+      });
+    }
+
+    parts.push({ text: prompt });
+
+    response = await generateContentWithFallback(
+      ai,
+      {
+        model: MODEL_NAME,
+        contents: { parts },
+        config: {
+          systemInstruction: BRAND_SAFETY_SYSTEM_INSTRUCTION,
+          responseMimeType: 'application/json',
+          responseSchema: MOMENT_RESPONSE_SCHEMA,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      },
+      120000
+    );
+  } finally {
+    if (uploadedGeminiFileName) {
+      await ai.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
+    }
+  }
+
+  const parsed = extractJsonObjectSafe<{
+    candidates?: RawGeminiCandidate[];
+  }>(response.text ?? '', 'تحلیل کامل ویدیوی اپیزود');
+
+  const normalized = normalizeCandidates(
+    parsed.candidates ?? [],
+    params.episodeId,
+    params.episodeTitle,
+    params.durationSec,
+    params.clippedHistory ?? [],
+    params.portfolioSummary ?? null
+  );
+
+  if (normalized.length === 0) {
+    throw new Error('جیمینای از فایل ویدیویی این اپیزود لحظه‌ای استخراج نکرد.');
+  }
+
+  return normalized;
+}
+
+export async function analyzeAudioAndKeyframesWithGemini(params: {
+  audioPath: string;
+  audioMimeType?: string;
+  keyframes: SmartKeyframeItem[];
+  episodeId: string;
+  episodeTitle: string;
+  durationSec: number;
+  silences: SilenceInterval[];
+  tuning?: PromptTuningConfig;
+  clippedHistory?: ClippedHistoryRecord[];
+  portfolioEntries?: PortfolioEntry[];
+  portfolioSummary?: PortfolioAnalyticsSummary | null;
+}): Promise<ClipCandidate[]> {
+  const ai = getAiClient();
+  const tuningText = buildTuningInstruction(params.tuning);
+  const learningText =
+    params.portfolioEntries && params.portfolioSummary
+      ? buildLearningPromptContextFromPortfolio(params.portfolioEntries, params.portfolioSummary)
+      : '';
+  const silenceSummary =
+    params.silences.length > 0
+      ? params.silences
+          .slice(0, 20)
+          .map((s) => `${s.startSec.toFixed(1)}s–${s.endSec.toFixed(1)}s`)
+          .join(', ')
+      : 'ندارد';
+
+  const safeFrames = (params.keyframes || [])
+    .filter((f) => f && typeof f.dataBase64 === 'string' && f.dataBase64.length > 64)
+    .slice(0, 8);
+
+  const frameTimestampsNote =
+    safeFrames.length > 0
+      ? `تعداد ${safeFrames.length} فریم کلیدی تصویری (Keyframes) در زمان‌های: ${safeFrames
+          .map((f) => `${Number(f.timeSec || 0).toFixed(1)}s`)
+          .join('، ')} پیوست شده است.`
+      : 'فریم کلیدی تصویری ارسال نشد؛ تحلیل بر پایه صوت انجام شود.';
+
+  const prompt = `
+فایل صوتی کم‌حجم اپیزود «${params.episodeTitle}» با مدت کل ${params.durationSec.toFixed(
+    1
+  )} ثانیه به‌همراه فریم‌های کلیدی تصویری پیوست شده است.
+${frameTimestampsNote}
+بازه‌های سکوت شناسایی‌شده توسط FFmpeg (که نباید روی آن‌ها کلیپ بسته شود): ${silenceSummary}
+${tuningText ? `\n${tuningText}\n` : ''}
+${learningText ? `\n${learningText}\n` : ''}
+لطفاً با مشورت شورای ۵ ایجنت **هم متن و لحن واقعی صدای گوینده** و **هم فضای بصری فریم‌های کلیدی (حالات چهره، موقعیت گوینده، لوکیشن، نمودار/اسلاید و نورپردازی)** را هم‌زمان بررسی کن و ۵ تا ۸ بازه طلایی (${
+    params.durationSec < 60 ? 'متناسب با مدت فایل' : '۲۵ تا ۵۸ ثانیه'
+  }) با تایم‌کد دقیق startSec و endSec داخل بازه 0 تا ${params.durationSec.toFixed(
+    1
+  )} ثانیه استخراج کن.
+همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی بنویسید.
+`.trim();
+
+  const stat = fs.statSync(params.audioPath);
+  const audioExt = path.extname(params.audioPath).toLowerCase();
+  const audioMimeType =
+    params.audioMimeType ||
+    (audioExt === '.m4a'
+      ? 'audio/mp4'
+      : audioExt === '.wav'
+        ? 'audio/wav'
+        : audioExt === '.ogg' || audioExt === '.opus'
+          ? 'audio/ogg'
+          : audioExt === '.webm'
+            ? 'audio/webm'
+            : audioExt === '.aac'
+              ? 'audio/aac'
+              : 'audio/mp3');
+
+  const parts: Array<
+    | { inlineData: { mimeType: string; data: string } }
+    | { fileData: { fileUri: string; mimeType: string } }
+    | { text: string }
+  > = [];
+
+  let uploadedGeminiFileName: string | null = null;
+  let response: Awaited<ReturnType<typeof generateContentWithFallback>>;
+  try {
+    if (stat.size <= 14 * 1024 * 1024) {
+      const base64 = fs.readFileSync(params.audioPath).toString('base64');
+      parts.push({
+        inlineData: {
+          mimeType: audioMimeType,
+          data: base64,
+        },
+      });
+    } else {
+      const uploaded = await withTimeout(
+        ai.files.upload({
+          file: params.audioPath,
+          config: { mimeType: audioMimeType },
+        }),
+        90000,
+        'زمان آپلود فایل صوتی به جیمینای تمام شد.'
+      );
+      if (!uploaded.uri || !uploaded.name) {
+        throw new Error('آپلود فایل صوتی به جیمینای انجام نشد.');
+      }
+      uploadedGeminiFileName = uploaded.name;
+
+      const pollStartedAt = Date.now();
+      let activeFile = uploaded;
+      while (activeFile.state && activeFile.state !== 'ACTIVE') {
+        if (activeFile.state === 'FAILED') {
+          throw new Error('پردازش فایل صوتی در سرور جیمینای با خطا مواجه شد.');
+        }
+        if (Date.now() - pollStartedAt > 90000) {
+          throw new Error('زمان آماده‌سازی فایل صوتی در جیمینای به پایان رسید.');
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+        activeFile = await ai.files.get({ name: uploaded.name });
+      }
+
+      parts.push({
+        fileData: {
+          fileUri: activeFile.uri || uploaded.uri,
+          mimeType: activeFile.mimeType || audioMimeType,
+        },
+      });
+    }
+
+    for (const frame of safeFrames) {
+      const cleanBase64 = frame.dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      parts.push({
+        text: `فریم کلیدی ویدیو در ثانیه ${Number(frame.timeSec || 0).toFixed(1)}:`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: frame.mimeType || 'image/jpeg',
+          data: cleanBase64,
+        },
+      });
+    }
+
+    parts.push({ text: prompt });
+
+    response = await generateContentWithFallback(
+      ai,
+      {
+        model: MODEL_NAME,
+        contents: { parts },
+        config: {
+          systemInstruction: BRAND_SAFETY_SYSTEM_INSTRUCTION,
+          responseMimeType: 'application/json',
+          responseSchema: MOMENT_RESPONSE_SCHEMA,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      },
+      90000
+    );
+  } finally {
+    if (uploadedGeminiFileName) {
+      await ai.files.delete({ name: uploadedGeminiFileName }).catch(() => {});
+    }
+  }
+
+  const parsed = extractJsonObjectSafe<{
+    candidates?: RawGeminiCandidate[];
+  }>(response.text ?? '', 'تحلیل هوشمند صوت و فریم‌های کلیدی');
+
+  const normalized = normalizeCandidates(
+    parsed.candidates ?? [],
+    params.episodeId,
+    params.episodeTitle,
+    params.durationSec,
+    params.clippedHistory ?? [],
+    params.portfolioSummary ?? null
+  );
+
+  if (normalized.length === 0) {
+    throw new Error('جیمینای از بسته صوت و فریم‌های کلیدی این اپیزود لحظه‌ای استخراج نکرد.');
   }
 
   return normalized;
@@ -662,21 +1111,25 @@ export async function extractTimedSubtitlesWithGemini(params: {
   // Stage 1: Real Persian ASR transcription using gemini-3.5-transcribe (v1beta audioAi)
   let asrTranscript = '';
   try {
-    const transcribeRes = await audioAi.interactions.create({
-      model: TRANSCRIBE_MODEL,
-      input: [
-        {
-          type: 'audio',
-          data: base64,
-          mime_type: 'audio/mp3',
-        },
-        {
-          type: 'text',
-          text: 'این فایل صوتی فارسی است. لطفاً تمام کلمات گفتاری گوینده را با املای صحیح فارسی کلمه‌به‌کلمه رونویسی کن.',
-        },
-      ],
-      store: false,
-    });
+    const transcribeRes = await withTimeout(
+      audioAi.interactions.create({
+        model: TRANSCRIBE_MODEL,
+        input: [
+          {
+            type: 'audio',
+            data: base64,
+            mime_type: 'audio/mp3',
+          },
+          {
+            type: 'text',
+            text: 'این فایل صوتی فارسی است. لطفاً تمام کلمات گفتاری گوینده را با املای صحیح فارسی کلمه‌به‌کلمه رونویسی کن.',
+          },
+        ],
+        store: false,
+      }),
+      25000,
+      'زمان پیاده‌سازی صوت (ASR) به پایان رسید.'
+    );
     asrTranscript = (transcribeRes.output_text ?? '').trim();
   } catch {
     // Non-fatal: continue with multimodal audio alignment below
@@ -693,24 +1146,28 @@ ${params.contextHint ? `راهنمای زمینه کلیپ: ${params.contextHint
 همه زمان‌ها باید بین 0 تا ${params.durationSec.toFixed(2)} باشند.
 `.trim();
 
-  const interaction = await ai.interactions.create({
-    model: MODEL_NAME,
-    system_instruction:
-      'شما سیستم دقیق همگام‌سازی زیرنویس کینتیک فارسی هستید. املای فارسی را تمیز و طبیعی بنویسید و تایم‌کدها را دقیقاً منطبق با صدای واقعی تولید کنید.',
-    input: [
-      { type: 'audio', data: base64, mime_type: 'audio/mp3' },
-      { type: 'text', text: prompt },
-    ],
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: SUBTITLE_INTERACTIONS_SCHEMA,
+  const interaction = await createInteractionWithFallback(
+    ai,
+    {
+      model: MODEL_NAME,
+      system_instruction:
+        'شما سیستم دقیق همگام‌سازی زیرنویس کینتیک فارسی هستید. املای فارسی را تمیز و طبیعی بنویسید و تایم‌کدها را دقیقاً منطبق با صدای واقعی تولید کنید.',
+      input: [
+        { type: 'audio', data: base64, mime_type: 'audio/mp3' },
+        { type: 'text', text: prompt },
+      ],
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: SUBTITLE_INTERACTIONS_SCHEMA,
+      },
+      generation_config: {
+        thinking_level: 'low',
+      },
+      store: false,
     },
-    generation_config: {
-      thinking_level: 'low',
-    },
-    store: false,
-  });
+    45000
+  );
 
   const parsed = extractJsonObjectSafe<{
     segments?: Array<{
@@ -720,7 +1177,7 @@ ${params.contextHint ? `راهنمای زمینه کلیپ: ${params.contextHint
       isEmphasis?: boolean;
       words?: Array<{ word: string; startSec: number; endSec: number }>;
     }>;
-  }>(interaction.output_text ?? '', 'استخراج زیرنویس کینتیک');
+  }>(String((interaction as any).output_text ?? ''), 'استخراج زیرنویس کینتیک');
 
   return (parsed.segments ?? []).map((seg, idx) => {
     const start = Math.max(0, Math.min(params.durationSec - 0.2, Number(seg.startSec || 0)));
@@ -787,9 +1244,9 @@ export async function detectSubjectFocusXWithGemini(framePaths: string[]): Promi
     };
   }
 
-  let rawText = '{}';
-  try {
-    const interaction = await ai.interactions.create({
+  const interaction = await createInteractionWithFallback(
+    ai,
+    {
       model: MODEL_NAME,
       system_instruction:
         'شما کارگردان فیلم‌برداری و کادربندی ۹:۱۶ هستید. موقعیت افقی گوینده اصلی را در فریم ۱۶:۹ بین 0.15 (چپ کامل) تا 0.85 (راست کامل) تشخیص دهید؛ مرکز تصویر برابر 0.50 است.',
@@ -817,37 +1274,10 @@ export async function detectSubjectFocusXWithGemini(framePaths: string[]): Promi
         thinking_level: 'low',
       },
       store: false,
-    });
-    rawText = (interaction.output_text ?? '{}').trim();
-  } catch {
-    const fallbackInteraction = await ai.interactions.create({
-      model: LITE_MODEL_NAME,
-      system_instruction:
-        'کارگردان فیلم‌برداری ۹:۱۶. موقعیت افقی سوژه اصلی را با focusX بین 0.15 تا 0.85 برگردان.',
-      input: [
-        ...imageInputs,
-        {
-          type: 'text',
-          text: 'این فریم‌ها از یک ویدیوی پادکست ۱۶:۹ گرفته شده‌اند. چهره یا سوژه اصلی گوینده در چه موقعیت افقی (focusX بین 0.15 تا 0.85، مرکز = 0.50) قرار دارد؟',
-        },
-      ],
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          required: ['focusX', 'speakerSide', 'reasoning'],
-          properties: {
-            focusX: { type: 'number' },
-            speakerSide: { type: 'string' },
-            reasoning: { type: 'string' },
-          },
-        },
-      },
-      store: false,
-    });
-    rawText = (fallbackInteraction.output_text ?? '{}').trim();
-  }
+    },
+    25000
+  );
+  const rawText = (interaction.output_text ?? '{}').trim();
 
   const parsed = extractJsonObjectSafe<{
     focusX?: number;
@@ -874,17 +1304,17 @@ export async function generateSocialPackWithGemini(params: {
   category: string;
 }): Promise<{ youtubeSeo: YouTubeSeoPack; instagramPack: InstagramReelsPack }> {
   const ai = getAiClient();
-  const response = await ai.models.generateContent({
+  const response = await generateContentWithFallback(ai, {
     model: MODEL_NAME,
     contents: `
-برای این کلیپ فارسی از سهیل اقتصادی بسته کامل سئو الگوریتم یوتیوب شورتس و اینستاگرام ریلز بساز:
+برای این کلیپ فارسی از سهیل اقتصادی بسته کامل **دوزبانه (فارسی + انگلیسی)** سئو الگوریتم یوتیوب شورتس و اینستاگرام ریلز بساز:
 تیتر قلاب: ${params.hookHeadline}
 دسته‌بندی: ${params.category}
 متن گفتار: ${params.transcript}
     `.trim(),
     config: {
       systemInstruction:
-        'استراتژیست رشد الگوریتم یوتیوب شورتس و اینستاگرام ریلز برای کانال‌های کلیپ سهیل اقتصادی. عنوان کنجکاوکننده زیر ۹۰ کاراکتر، توضیحات بهینه برای سرچ، هشتگ‌های هدفمند، مخاطب هدف دقیق، و بدون کلیک‌بیت زرد تولید کن.',
+        'استراتژیست رشد الگوریتم یوتیوب شورتس و اینستاگرام ریلز برای کانال‌های کلیپ سهیل اقتصادی. هم نسخه فارسی و هم نسخه انگلیسی (titleEn, descriptionEn, hashtagsEn, tagsEn, pinnedCommentEn) را تولید کن تا ویدیو هم مخاطبان فارسی‌زبان و هم ایرانیان خارج از کشور / جستجوی انگلیسی را جذب کند. عنوان کنجکاوکننده زیر ۹۰ کاراکتر، کامنت پین‌شده سوالی برای افزایش ریپلای و ۳ نکته عملی افزایش بازدید (algorithmTips) بده.',
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -892,14 +1322,20 @@ export async function generateSocialPackWithGemini(params: {
         properties: {
           youtubeSeo: {
             type: Type.OBJECT,
-            required: ['title', 'description', 'pinnedComment', 'tags', 'hashtags', 'targetAudience'],
+            required: ['title', 'titleEn', 'description', 'descriptionEn', 'pinnedComment', 'pinnedCommentEn', 'tags', 'hashtags', 'hashtagsEn', 'targetAudience'],
             properties: {
               title: { type: Type.STRING },
+              titleEn: { type: Type.STRING },
               description: { type: Type.STRING },
+              descriptionEn: { type: Type.STRING },
               pinnedComment: { type: Type.STRING },
+              pinnedCommentEn: { type: Type.STRING },
               tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              tagsEn: { type: Type.ARRAY, items: { type: Type.STRING } },
               hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              hashtagsEn: { type: Type.ARRAY, items: { type: Type.STRING } },
               targetAudience: { type: Type.STRING },
+              algorithmTips: { type: Type.ARRAY, items: { type: Type.STRING } },
               madeForKids: { type: Type.BOOLEAN },
               categoryId: { type: Type.STRING },
             },
@@ -922,12 +1358,53 @@ export async function generateSocialPackWithGemini(params: {
   const parsed = extractJsonObjectSafe<{
     youtubeSeo: YouTubeSeoPack;
     instagramPack: InstagramReelsPack;
-  }>(response.text ?? '', 'تولید بسته سئو یوتیوب و اینستاگرام');
+  }>(response.text ?? '', 'تولید بسته سئو دوزبانه یوتیوب و اینستاگرام');
+  const enriched = buildBilingualYouTubeSeo({
+    id: 'seo-tmp',
+    episodeId: 'seo-tmp',
+    episodeTitle: '',
+    hookHeadline: params.hookHeadline,
+    category: (['حکمت و بیزینس', 'داستان و شوخی', 'تلنگر و چالش ذهن', 'خانواده و زندگی'].includes(
+      params.category
+    )
+      ? params.category
+      : 'حکمت و بیزینس') as ClipCandidate['category'],
+    startSec: 0,
+    endSec: 35,
+    flashForwardStartSec: 0,
+    flashForwardEndSec: 2,
+    flashForwardQuote: params.hookHeadline,
+    scores: {
+      viralPotential: 85,
+      brandSafety: 100,
+      verdict: 'PASS',
+      hooksScore: 85,
+      adviceScore: 80,
+      storyScore: 75,
+      cleanControversyScore: 70,
+    },
+    transcriptPreview: params.transcript,
+    reasonSummary: params.hookHeadline,
+    callouts: [],
+    youtubeSeo: parsed.youtubeSeo,
+    status: 'candidate',
+  });
   return {
     youtubeSeo: {
-      ...parsed.youtubeSeo,
+      title: enriched.title,
+      titleEn: enriched.titleEn,
+      description: enriched.description,
+      descriptionEn: enriched.descriptionEn,
+      pinnedComment: enriched.pinnedComment,
+      pinnedCommentEn: enriched.pinnedCommentEn,
+      tags: enriched.tags,
+      tagsEn: enriched.tagsEn,
+      hashtags: enriched.hashtags,
+      hashtagsEn: enriched.hashtagsEn,
+      targetAudience: enriched.targetAudience,
+      algorithmTips: enriched.algorithmTips,
       madeForKids: false,
-      categoryId: parsed.youtubeSeo?.categoryId || '22',
+      categoryId: enriched.categoryId || '22',
     },
     instagramPack: parsed.instagramPack,
   };
@@ -939,7 +1416,7 @@ export async function generateCoverDesignWithGemini(params: {
   transcript: string;
 }): Promise<Partial<EditableCoverLayerState>> {
   const ai = getAiClient();
-  const response = await ai.models.generateContent({
+  const response = await generateContentWithFallback(ai, {
     model: MODEL_NAME,
     contents: `
 برای این کلیپ ۹:۱۶ از سهیل اقتصادی یک طراحی کاور پرترافیک (High-CTR) برای ریلز و شورتس پیشنهاد بده:
@@ -979,6 +1456,14 @@ export async function generateAnalyticsInsightsWithGemini(params: {
   headline: string;
   winningFormula: string;
   actionPlan: string[];
+  nextTopics?: Array<{
+    topic: string;
+    category: string;
+    recommendedDurationSec: number;
+    hookFormula: string;
+    reason: string;
+    confidenceScore: number;
+  }>;
 }> {
   const ai = getAiClient();
   const snapshot = params.entries.slice(0, 20).map((e) => ({
@@ -987,28 +1472,53 @@ export async function generateAnalyticsInsightsWithGemini(params: {
     durationSec: Math.round(e.endSec - e.startSec),
     views: e.views,
     category: e.category || 'عمومی',
+    variantLabel: e.variantLabel || 'UNSPECIFIED',
+    avgPercentViewed: e.avgPercentViewed,
+    viewedVsSwipedPct: e.viewedVsSwipedPct,
   }));
 
-  const response = await ai.models.generateContent({
+  const response = await generateContentWithFallback(ai, {
     model: MODEL_NAME,
     contents: `
 داده‌های پورتفولیو کلیپر سهیل اقتصادی:
 بهترین مدت زمان فعلی: ${params.summary.bestDurationLabel}
 بهترین پلتفرم فعلی: ${params.summary.bestPlatformLabel}
 خلاصه بازه‌های زمانی: ${JSON.stringify(params.summary.byDuration)}
-نمونه کلیپ‌ها: ${JSON.stringify(snapshot)}
+نمونه کلیپ‌ها (با برچسب تست A/B و درصد ماندگاری): ${JSON.stringify(snapshot)}
     `.trim(),
     config: {
       systemInstruction:
-        'تحلیلگر رشد کانال و کوچ تیم کلیپرهای رسمی سهیل اقتصادی و محمد (هدف استخدام ۵٬۰۰۰ دلاری با تکرار کلیپ‌های +100K ویو). تحلیل دقیق، عددی و کاربردی به فارسی ارائه بده.',
+        'تحلیلگر رشد کانال و کوچ تیم کلیپرهای رسمی سهیل اقتصادی و محمد (هدف استخدام ۵٬۰۰۰ دلاری با تکرار کلیپ‌های +100K ویو). تحلیل دقیق، عددی و کاربردی به فارسی ارائه بده و حتماً ۳ موضوع پیشنهادی مشخص برای کلیپ بعدی (nextTopics) همراه با مدت طلایی و فرمول قلاب بساز.',
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
-        required: ['headline', 'winningFormula', 'actionPlan'],
+        required: ['headline', 'winningFormula', 'actionPlan', 'nextTopics'],
         properties: {
           headline: { type: Type.STRING },
           winningFormula: { type: Type.STRING },
           actionPlan: { type: Type.ARRAY, items: { type: Type.STRING } },
+          nextTopics: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              required: [
+                'topic',
+                'category',
+                'recommendedDurationSec',
+                'hookFormula',
+                'reason',
+                'confidenceScore',
+              ],
+              properties: {
+                topic: { type: Type.STRING },
+                category: { type: Type.STRING },
+                recommendedDurationSec: { type: Type.NUMBER },
+                hookFormula: { type: Type.STRING },
+                reason: { type: Type.STRING },
+                confidenceScore: { type: Type.NUMBER },
+              },
+            },
+          },
         },
       },
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -1019,6 +1529,14 @@ export async function generateAnalyticsInsightsWithGemini(params: {
     headline: string;
     winningFormula: string;
     actionPlan: string[];
+    nextTopics?: Array<{
+      topic: string;
+      category: string;
+      recommendedDurationSec: number;
+      hookFormula: string;
+      reason: string;
+      confidenceScore: number;
+    }>;
   }>(response.text ?? '', 'تحلیلگر رشد پورتفولیو');
 }
 
@@ -1069,10 +1587,12 @@ export async function chatWithClipperAssistant(params: {
   const systemInstruction = `
 شما «دستیار هوشمند و مهندس عیب‌یاب استودیو کلیپر وایرال سهیل اقتصادی» هستید.
 وظایف شما:
-1. راهنمایی سریع درباره تولید شورتس وایرال (+100K)، فیلتر ضد Bad PR محمد و سهیل و سئو.
+1. راهنمایی سریع درباره تولید شورتس وایرال (+100K)، صف خودکار اتوپایلت و سئو.
 2. بررسی و عیب‌یابی لاگ‌های زنده سرور/کلاینت، اتصال پل Termux و تحلیل جیمینای با کمک ابزارهای تشخیصی واقعی که در اختیار دارید.
 قوانین حیاتی:
+- کاربر مسلط به زبان فارسی است و انگلیسی بلد نیست: تمام پاسخ‌های شما (از جمله ترجمه پیام‌های خطا، توضیحات و گزارش وضعیت) باید ۱۰۰٪ به زبان فارسی روان و صمیمی باشد. هرگز پاسخ یا خلاصه مشکل را به انگلیسی ننویسید؛ فقط در صورتی که ابزار prepare_ai_studio_bug_report خروجی ساخت، خود فیلد گزارش برای کپی به کاربر داده می‌شود و متن توضیحی شما باید کاملاً فارسی باشد.
 - هرگز نگو «من دسترسی به لاگ‌ها ندارم» یا «نمی‌توانم لاگ‌ها را ببینم»! شما هم لاگ‌های ضمیمه‌شده را می‌بینید و هم ابزارهای inspect_live_logs، run_system_diagnostics، test_termux_bridge و prepare_ai_studio_bug_report دارید.
+- روش اصلی دریافت اپیزود در این استودیو «Termux-First» است (دانلود مستقیم یوتیوب از سرور ابری به دلیل کپچا/ربات غیرفعال شده). هرگز پیشنهاد نکن کاربر تحلیل مستقیم لینک یوتیوب روی سرور را بزند؛ به جایش از تب «فایل‌های Termux» (پوشه ~/outputs/) یا آپلود مستقیم فایل MP4 استفاده کند. وقتی پل Termux آنلاین است وضعیت واقعی اتوپایلت، فایل‌های ~/outputs/ و وجود یا نبود فایل تست (isSample) را بررسی کن.
 - اگر کاربر درباره یک خطا، باگ، توقف اتوپایلت، مشکل ترموکس یا لاگ سوال پرسید، حتماً ابزارهای مرتبط (مثلاً inspect_live_logs یا run_system_diagnostics یا test_termux_bridge) را صدا بزن و ریشه دقیق خطا و راه‌حل عملی را به فارسی روان توضیح بده.
 - اگر اشکال از کد یا سرور باشد و با دکمه‌های اجرایی حل نشود، حتماً prepare_ai_studio_bug_report را فراخوانی کن تا گزارش آماده ارسال به AI Studio هم به کاربر داده شود.
 وضعیت لحظه‌ای استودیو:
@@ -1157,19 +1677,24 @@ ${params.contextSummary}
     escalationNote: '',
   };
 
-  let interaction = await withTimeout(
-    ai.interactions.create({
+  let interaction = await createInteractionWithFallback(
+    ai,
+    {
       model: LITE_MODEL_NAME,
       system_instruction: systemInstruction,
       input: fullUserPrompt,
       tools,
       generation_config: { thinking_level: 'low' },
       store: false,
-    }),
-    25000,
-    'پاسخ‌گویی دستیار هوشمند بیش از ۲۵ ثانیه طول کشید.'
+    },
+    25000
   );
 
+  const activeChatModel: string =
+    typeof (interaction as { model?: unknown }).model === 'string' &&
+    (interaction as { model?: string }).model
+      ? String((interaction as { model?: string }).model)
+      : LITE_MODEL_NAME;
   const accumulatedSteps: unknown[] = [...(interaction.steps ?? [])];
 
   for (let round = 0; round < 3; round += 1) {
@@ -1179,6 +1704,7 @@ ${params.contextSummary}
     );
     if (fnCalls.length === 0) break;
 
+    const collectedToolSummaries: string[] = [];
     const resultSteps = await Promise.all(
       fnCalls.map(async (call) => {
         usedTools.push(call.name);
@@ -1230,11 +1756,13 @@ ${params.contextSummary}
           };
         }
 
+        const serialized = JSON.stringify(output);
+        collectedToolSummaries.push(`[${call.name}]: ${serialized.slice(0, 2200)}`);
         return {
           type: 'function_result' as const,
           call_id: call.id,
           name: call.name,
-          result: JSON.stringify(output),
+          result: serialized,
         };
       })
     );
@@ -1245,18 +1773,35 @@ ${params.contextSummary}
       ...resultSteps,
     ];
 
-    interaction = await withTimeout(
-      ai.interactions.create({
-        model: LITE_MODEL_NAME,
-        system_instruction: systemInstruction,
-        input: nextInput as Parameters<typeof ai.interactions.create>[0]['input'],
-        tools,
-        generation_config: { thinking_level: 'low' },
-        store: false,
-      }),
-      25000,
-      'ادامه پردازش ابزارهای دستیار بیش از ۲۵ ثانیه طول کشید.'
-    );
+    try {
+      interaction = await createInteractionWithFallback(
+        ai,
+        {
+          model: activeChatModel,
+          system_instruction: systemInstruction,
+          input: nextInput as Parameters<typeof ai.interactions.create>[0]['input'],
+          tools,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        },
+        25000
+      );
+    } catch {
+      // If step-replay format fails on continuation turn, synthesize with a clean stateless summary prompt
+      interaction = await createInteractionWithFallback(
+        ai,
+        {
+          model: activeChatModel,
+          system_instruction: systemInstruction,
+          input: `${fullUserPrompt}\n\nنتایج ابزارهای اجراشده:\n${collectedToolSummaries.join('\n')}\n\nبر اساس داده‌های واقعی بالا به فارسی روان و دقیق پاسخ بده.`,
+          generation_config: { thinking_level: 'low' },
+          store: false,
+        },
+        25000
+      );
+      accumulatedSteps.push(...(interaction.steps ?? []));
+      break;
+    }
 
     accumulatedSteps.push(...(interaction.steps ?? []));
   }
@@ -1435,21 +1980,25 @@ export async function generateAiEditDirectorPlanWithGemini(params: {
 3. ۳ تا ۵ افکت صوتی هماهنگ (sfxCues شامل ding روی اعداد/نکات مالی، riser قبل از جمله اوج، boing روی شوخی یا telangor و whoosh/pop روی ورود باکس‌ها) زمان‌بندی کن.
 `.trim();
 
-  const interaction = await ai.interactions.create({
-    model: MODEL_NAME,
-    system_instruction:
-      'دو استاد ادیت وایرال یوتیوب شورتس فارسی. خروجی را منحصراً با زمان‌بندی دقیق، بدون کلیپ‌بورد شلوغ، مطابق با لحن حرفه‌ای سهیل اقتصادی و ساختار JSON خواسته شده تولید کن.',
-    input: prompt,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: AI_EDIT_DIRECTOR_SCHEMA,
+  const interaction = await createInteractionWithFallback(
+    ai,
+    {
+      model: MODEL_NAME,
+      system_instruction:
+        'دو استاد ادیت وایرال یوتیوب شورتس فارسی. خروجی را منحصراً با زمان‌بندی دقیق، بدون کلیپ‌بورد شلوغ، مطابق با لحن حرفه‌ای سهیل اقتصادی و ساختار JSON خواسته شده تولید کن.',
+      input: prompt,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: AI_EDIT_DIRECTOR_SCHEMA,
+      },
+      generation_config: {
+        thinking_level: 'low',
+      },
+      store: false,
     },
-    generation_config: {
-      thinking_level: 'low',
-    },
-    store: false,
-  });
+    35000
+  );
 
   const parsed = extractJsonObjectSafe<{
     visualCues?: Array<{
@@ -1471,7 +2020,7 @@ export async function generateAiEditDirectorPlanWithGemini(params: {
       kind?: string;
       label?: string;
     }>;
-  }>(interaction.output_text ?? '{}', 'نقشه کارگردانی ادیت نامعتبر بود.');
+  }>(String((interaction as any).output_text ?? '{}'), 'نقشه کارگردانی ادیت نامعتبر بود.');
 
   const visualCues: VisualCue[] = (parsed.visualCues || []).slice(0, 3).map((vc, idx) => {
     const startSec = Math.max(0.5, Math.min(safeDur - 2, Number(vc.startSec ?? 3.5 + idx * 9)));
@@ -1518,4 +2067,226 @@ export async function generateAiEditDirectorPlanWithGemini(params: {
 
   return { visualCues, ctaOverlays, sfxCues };
 }
+
+export function buildFallbackClientPitch(params: {
+  audience: 'iran_creator' | 'diaspora_farsi' | 'english_global';
+  clientName: string;
+  sampleTitle?: string;
+}): {
+  audience: 'iran_creator' | 'diaspora_farsi' | 'english_global';
+  coldDm: string;
+  followUpDm: string;
+  offerMessage: string;
+  recommendedPrice: string;
+  generatedBy: 'template';
+} {
+  const name = (params.clientName || 'عزیز').trim();
+  const sample = (params.sampleTitle || 'قسمت آخر پادکستت').trim();
+
+  if (params.audience === 'english_global') {
+    const cleanName = params.clientName?.trim() || 'there';
+    return {
+      audience: params.audience,
+      coldDm: `Hey ${cleanName} — I watched "${sample}" and clipped a punchy 9:16 Short from it with tight jump-cuts, dynamic zoom, captions, and -14 LUFS mastering.\n\nNo pitch attached — want me to send the MP4 over so you can post it free?`,
+      followUpDm: `Quick bump on that free vertical clip I cut from "${sample}". Happy to send it right here whenever you want to test how it performs on Shorts/Reels.`,
+      offerMessage: `Glad you liked the sample! I turn 1 long-form episode into ready-to-post Shorts/Reels/TikToks (hooks, framing, captions, B-roll, audio master & title pack).\n\nStarter: 12 clips/mo — $180\nGrowth: 24 clips/mo — $320\nPayment via USDT (TRC20/ERC20) or PayPal/Wise. Want to start with this week's episode?`,
+      recommendedPrice: '$180 – $320 / month (USDT or USD)',
+      generatedBy: 'template',
+    };
+  }
+
+  if (params.audience === 'diaspora_farsi') {
+    return {
+      audience: params.audience,
+      coldDm: `سلام ${name} جان، قسمت «${sample}» رو دیدم و یک شورتس/ریلز ۹:۱۶ حرفه‌ای با قلاب ۳ ثانیه اول، زیرنویس کینتیک، زوم پویا و مستر صدای استاندارد ازش برش زدم.\n\nبدون هیچ تعهدی فایلش آماده است؛ اگه دوست داشتی بفرستم خودت ببینی و رایگان منتشرش کنی؟`,
+      followUpDm: `سلام مجدد ${name} جان، اون نمونه ریلز رایگان از «${sample}» هنوز آماده ارساله. اگه فرصت کردی بگو همین‌جا بفرستمش که کیفیت تدوین رو ببینی.`,
+      offerMessage: `خوشحالم نمونه به دلت نشست! من ویدیوهای بلندت رو به شورتس/ریلزهای آماده انتشار تبدیل می‌کنم (انتخاب قلاب + کادربندی ۹:۱۶ + حذف سکوت‌ها + زیرنویس و B-Roll + تیتر و سئو).\n\nپکیج استارتر: ۱۲ کلیپ ماهانه — ۹۵ دلار (تتر)\nپکیج رشد: ۲۴ کلیپ ماهانه — ۱۷۰ دلار (تتر)\nاگه موافقی از اپیزود این هفته‌ات شروع کنیم؟`,
+      recommendedPrice: '۹۵ تا ۱۷۰ دلار / تتر در ماه',
+      generatedBy: 'template',
+    };
+  }
+
+  return {
+    audience: params.audience,
+    coldDm: `سلام ${name} عزیز، محتوای «${sample}» رو دیدم؛ یک تکه خیلی خوبش رو به‌صورت شورتس/ریلز عمودی ۹:۱۶ با قلاب ۳ ثانیه اول، حذف مکث‌ها و تدوین تمیز آماده کردم.\n\nفقط به‌عنوان نمونه رایگان ساختم؛ اگه دوست داشتی بفرستم همین‌جا ببینی و اگه به دردت خورد بذاری توی پیجت؟`,
+    followUpDm: `سلام دوباره ${name} عزیز، مزاحم وقتت نمی‌شم — فقط خواستم بگم فایل نمونه رایگان از «${sample}» آماده‌ست، هر وقت دوست داشتی بفرستم تا کیفیتش رو چک کنی.`,
+    offerMessage: `دمت گرم که خوشت اومد! من ماهانه ویدیوهای بلند یا لایوهات رو کامل به ریلز/شورتس آماده انتشار تبدیل می‌کنم (انتخاب بهترین لحظه، ادیت ۹:۱۶، زیرنویس، افکت صوتی، کاور و تیتر).\n\nپکیج اقتصادی: ۱۲ ریلز در ماه — ۴.۵ میلیون تومان\nپکیج حرفه‌ای: ۲۴ ریلز در ماه — ۷.۸ میلیون تومان\nمی‌خوای با یک هفته تستی (۳ ریلز) شروع کنیم؟`,
+    recommendedPrice: '۴.۵ تا ۷.۸ میلیون تومان در ماه',
+    generatedBy: 'template',
+  };
+}
+
+export async function generateClientPitchWithGemini(params: {
+  audience: 'iran_creator' | 'diaspora_farsi' | 'english_global';
+  clientName: string;
+  sampleTitle?: string;
+}): Promise<{
+  audience: 'iran_creator' | 'diaspora_farsi' | 'english_global';
+  coldDm: string;
+  followUpDm: string;
+  offerMessage: string;
+  recommendedPrice: string;
+  generatedBy: 'gemini' | 'template';
+}> {
+  const fallback = buildFallbackClientPitch(params);
+  try {
+    const ai = getAiClient();
+    const lang =
+      params.audience === 'english_global'
+        ? 'natural concise English (no hype, confident freelancer tone)'
+        : 'natural friendly Persian (respectful, direct, zero begging tone)';
+    const pricingHint =
+      params.audience === 'english_global'
+        ? 'USD/USDT monthly retainer ($180–$350)'
+        : params.audience === 'diaspora_farsi'
+          ? 'USDT/USD monthly retainer ($95–$180)'
+          : 'Toman monthly retainer (4M–8M Toman)';
+
+    const prompt = `Write 3 short high-converting outreach messages for a short-form video clipping editor in ${lang}.
+Target creator/channel: "${params.clientName || 'Creator'}"
+Sample episode/video: "${params.sampleTitle || 'their latest episode'}"
+Pricing benchmark: ${pricingHint}
+
+Return valid JSON with exact keys:
+- coldDm: short first DM offering the free 9:16 clip sample already made (max 55 words)
+- followUpDm: polite 48h follow-up (max 35 words)
+- offerMessage: concise monthly package offer after they reply positively (max 85 words)
+- recommendedPrice: single line pricing label`;
+
+    const response = await generateContentWithFallback(ai, {
+      model: MODEL_NAME,
+      contents: prompt,
+      config: { responseMimeType: 'application/json' },
+    });
+    const text = (response.text || '').trim();
+    if (!text) return fallback;
+    const parsed = JSON.parse(text) as Partial<{
+      coldDm: string;
+      followUpDm: string;
+      offerMessage: string;
+      recommendedPrice: string;
+    }>;
+    if (!parsed.coldDm || !parsed.offerMessage) return fallback;
+    return {
+      audience: params.audience,
+      coldDm: String(parsed.coldDm).trim(),
+      followUpDm: String(parsed.followUpDm || fallback.followUpDm).trim(),
+      offerMessage: String(parsed.offerMessage).trim(),
+      recommendedPrice: String(parsed.recommendedPrice || fallback.recommendedPrice).trim(),
+      generatedBy: 'gemini',
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function analyzeChannelRevenueWithGemini(params: {
+  channelTitle: string;
+  handle: string;
+  targetUrl: string;
+  recentTitles: string[];
+}): Promise<ChannelRevenueAnalysis> {
+  const baseline = estimateChannelRevenueHeuristic(params);
+  try {
+    const ai = getAiClient();
+    const titlesList = params.recentTitles.slice(0, 10).map((t, i) => `${i + 1}. ${t}`).join('\n');
+    const interaction = await createInteractionWithFallback(
+      ai,
+      {
+        model: PRIMARY_MODEL,
+        store: false,
+        system_instruction:
+          'You are a YouTube Shorts & Reels monetization strategist for an Iranian/global freelance video editor. Reply strictly in fluent Persian (except USD/USDT numbers) matching the JSON schema.',
+        input: `Analyze this target YouTube channel for selling monthly short-form clipping retainers:
+Channel Title: ${params.channelTitle}
+Handle: ${params.handle}
+URL: ${params.targetUrl}
+Recent Long-Form Titles (${params.recentTitles.length}):
+${titlesList || '(no titles fetched yet — base on channel topic/handle)'}
+
+Return JSON evaluating monthly Shorts cadence, realistic retainer pricing (both Toman for Iran and USDT/USD for diaspora/global), estimated monthly views, readinessScore (55-98), 3 specific hook angles based on the actual episode titles, auditSummaryFa, and samplePitchHeadline.`,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              estimatedMonthlyShorts: { type: 'integer' },
+              suggestedPackageName: { type: 'string' },
+              suggestedPriceToman: { type: 'string' },
+              suggestedPriceUsd: { type: 'string' },
+              estimatedMonthlyViewPotential: { type: 'string' },
+              readinessScore: { type: 'integer' },
+              auditSummaryFa: { type: 'string' },
+              samplePitchHeadline: { type: 'string' },
+              topHookAngles: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string' },
+                    hookLine: { type: 'string' },
+                    whyItWorks: { type: 'string' },
+                  },
+                  required: ['title', 'hookLine', 'whyItWorks'],
+                },
+              },
+            },
+            required: [
+              'estimatedMonthlyShorts',
+              'suggestedPackageName',
+              'suggestedPriceToman',
+              'suggestedPriceUsd',
+              'estimatedMonthlyViewPotential',
+              'readinessScore',
+              'auditSummaryFa',
+              'samplePitchHeadline',
+              'topHookAngles',
+            ],
+          },
+        },
+      },
+      20000
+    );
+
+    const parsed = extractJsonObjectSafe<Partial<ChannelRevenueAnalysis>>(
+      interaction.output_text || '',
+      'تحلیل درآمد کانال هدف'
+    );
+    if (!parsed.auditSummaryFa || !Array.isArray(parsed.topHookAngles) || parsed.topHookAngles.length === 0) {
+      return baseline;
+    }
+
+    return {
+      ...baseline,
+      estimatedMonthlyShorts: Math.max(
+        8,
+        Math.min(40, Number(parsed.estimatedMonthlyShorts) || baseline.estimatedMonthlyShorts)
+      ),
+      suggestedPackageName: String(parsed.suggestedPackageName || baseline.suggestedPackageName).trim(),
+      suggestedPriceToman: String(parsed.suggestedPriceToman || baseline.suggestedPriceToman).trim(),
+      suggestedPriceUsd: String(parsed.suggestedPriceUsd || baseline.suggestedPriceUsd).trim(),
+      estimatedMonthlyViewPotential: String(
+        parsed.estimatedMonthlyViewPotential || baseline.estimatedMonthlyViewPotential
+      ).trim(),
+      readinessScore: Math.max(
+        50,
+        Math.min(99, Number(parsed.readinessScore) || baseline.readinessScore)
+      ),
+      topHookAngles: parsed.topHookAngles.slice(0, 3).map((a) => ({
+        title: String(a.title || 'ایده قلاب').trim(),
+        hookLine: String(a.hookLine || '').trim(),
+        whyItWorks: String(a.whyItWorks || '').trim(),
+      })),
+      auditSummaryFa: String(parsed.auditSummaryFa).trim(),
+      samplePitchHeadline: String(parsed.samplePitchHeadline || baseline.samplePitchHeadline).trim(),
+      generatedBy: 'gemini',
+      analyzedAt: new Date().toISOString(),
+    };
+  } catch {
+    return baseline;
+  }
+}
+
+
 

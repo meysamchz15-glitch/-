@@ -19,6 +19,7 @@ import {
   Trophy,
   Volume2,
   VolumeX,
+  Zap,
 } from 'lucide-react';
 import type {
   ClipCandidate,
@@ -101,6 +102,7 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
   const [relTime, setRelTime] = useState(0);
+  const [hookLoopMode, setHookLoopMode] = useState(false);
   const [showSafeZone, setShowSafeZone] = useState(true);
   const firedCueKeysRef = useRef<Set<string>>(new Set());
 
@@ -147,6 +149,7 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
     if (!playing) return;
     let rafId = 0;
     let prevTs = performance.now();
+    const hookLoopCap = Math.min(5, safeDuration);
 
     const tick = (now: number) => {
       const dt = (now - prevTs) / 1000;
@@ -155,7 +158,10 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
       if (videoRef.current && mediaSource) {
         const vTime = videoRef.current.currentTime;
         const rTime = Math.max(0, vTime - candidate.startSec);
-        if (vTime >= candidate.endSec || videoRef.current.ended) {
+        const reachedEnd = hookLoopMode
+          ? rTime >= hookLoopCap || vTime >= candidate.endSec || videoRef.current.ended
+          : vTime >= candidate.endSec || videoRef.current.ended;
+        if (reachedEnd) {
           videoRef.current.currentTime = candidate.startSec;
           if (bgVideoRef.current) bgVideoRef.current.currentTime = candidate.startSec;
           setRelTime(0);
@@ -166,7 +172,8 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
       } else {
         setRelTime((prev) => {
           const next = prev + dt;
-          if (next >= safeDuration) {
+          const cap = hookLoopMode ? hookLoopCap : safeDuration;
+          if (next >= cap) {
             firedCueKeysRef.current.clear();
             return 0;
           }
@@ -178,7 +185,7 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [playing, mediaSource, candidate.startSec, candidate.endSec, safeDuration]);
+  }, [playing, hookLoopMode, mediaSource, candidate.startSec, candidate.endSec, safeDuration]);
 
   // Trigger live Web Audio SFX stingers for hook, callouts, visualCues, ctaOverlays, and custom sfxCues
   useEffect(() => {
@@ -231,6 +238,11 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
 
   const togglePlay = () => {
     const next = !playing;
+    if (!next) {
+      setHookLoopMode(false);
+    } else if (hookLoopMode) {
+      setHookLoopMode(false);
+    }
     setPlaying(next);
     if (videoRef.current && mediaSource) {
       if (next) {
@@ -241,9 +253,9 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
           videoRef.current.currentTime = candidate.startSec;
           if (bgVideoRef.current) bgVideoRef.current.currentTime = candidate.startSec;
         }
-        void videoRef.current.play();
+        void videoRef.current.play().catch(() => {});
         if (bgVideoRef.current && !useSingleStreamLowRam) {
-          void bgVideoRef.current.play();
+          void bgVideoRef.current.play().catch(() => {});
         }
       } else {
         videoRef.current.pause();
@@ -252,7 +264,30 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
     }
   };
 
+  const toggleHook5sTest = () => {
+    if (hookLoopMode && playing) {
+      setHookLoopMode(false);
+      setPlaying(false);
+      videoRef.current?.pause();
+      bgVideoRef.current?.pause();
+      return;
+    }
+    setHookLoopMode(true);
+    setRelTime(0);
+    firedCueKeysRef.current.clear();
+    if (videoRef.current && mediaSource) {
+      videoRef.current.currentTime = candidate.startSec;
+      if (bgVideoRef.current) bgVideoRef.current.currentTime = candidate.startSec;
+      void videoRef.current.play().catch(() => {});
+      if (bgVideoRef.current && !useSingleStreamLowRam) {
+        void bgVideoRef.current.play().catch(() => {});
+      }
+    }
+    setPlaying(true);
+  };
+
   const resetPlayhead = () => {
+    setHookLoopMode(false);
     setPlaying(false);
     setRelTime(0);
     firedCueKeysRef.current.clear();
@@ -434,6 +469,33 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
             </div>
           )}
 
+          {/* Live 3-Second Hook VFX Preview Overlay */}
+          {settings.hookVfxPreset === 'cinematic_vignette' && (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 z-[5] pointer-events-none bg-[radial-gradient(circle_at_center,transparent_46%,rgba(0,0,0,0.68)_100%)]"
+            />
+          )}
+          {settings.hookVfxPreset === 'pulse_flash' && relTime < 0.65 && (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 z-[6] pointer-events-none bg-amber-100 transition-opacity duration-150"
+              style={{ opacity: Math.max(0, 0.35 * (1 - relTime / 0.65)) }}
+            />
+          )}
+          {settings.hookVfxPreset === 'rgb_glitch' && relTime < 0.75 && (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 z-[6] pointer-events-none mix-blend-screen border-x-4 border-cyan-400/55 shadow-[inset_6px_0_0_rgba(244,63,94,0.45),inset_-6px_0_0_rgba(34,211,238,0.45)]"
+            />
+          )}
+          {settings.hookVfxPreset === 'zoom_burst' && relTime < 2.6 && (
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 z-[5] pointer-events-none ring-2 ring-inset ring-amber-400/45 bg-amber-500/[0.04]"
+            />
+          )}
+
           {/* Top Safe Zone Hook Banner */}
           <div className="absolute left-3 right-12 top-6 z-10 flex flex-col items-center gap-1.5 pointer-events-none">
             <div
@@ -535,32 +597,54 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
 
           {/* Kinetic Persian Subtitle Overlay strictly inside Safe Zone */}
           <div className="absolute left-3 right-14 bottom-24 z-10 flex min-h-[72px] items-center justify-center text-center pointer-events-none">
-            {activeSubtitle && (
-              <p
-                data-testid="live-preview-subtitle"
-                className="text-base sm:text-lg font-black leading-snug tracking-normal drop-shadow-[0_3px_6px_rgba(0,0,0,0.95)]"
-                style={{
-                  WebkitTextStroke: '0.6px #000',
-                }}
-              >
-                {activeSubtitle.words.map((w, idx) => {
-                  const isCurrentWord =
-                    relTime >= w.startSec && relTime <= w.endSec;
-                  return (
-                    <span
-                      key={`${activeSubtitle.id}-${idx}`}
-                      className={`inline-block mx-0.5 transition-transform duration-100 ${
-                        isCurrentWord
-                          ? `${highlightTextClass} scale-110`
-                          : 'text-white'
-                      }`}
-                    >
-                      {w.word}
-                    </span>
-                  );
-                })}
-              </p>
-            )}
+            {activeSubtitle && (() => {
+              const motionStyle = settings.captionMotionStyle || 'word_pop';
+              const isGoldBox = motionStyle === 'gold_box';
+              const isKineticBold = motionStyle === 'kinetic_bold';
+              const isWordPop = motionStyle === 'word_pop' || isKineticBold;
+              return (
+                <div
+                  className={
+                    isGoldBox
+                      ? 'rounded-xl border border-amber-400/75 bg-[#080B12]/90 px-3.5 py-2 shadow-xl backdrop-blur-sm transition-all duration-150'
+                      : ''
+                  }
+                >
+                  <p
+                    data-testid="live-preview-subtitle"
+                    className={`${
+                      isKineticBold ? 'text-lg sm:text-xl' : 'text-base sm:text-lg'
+                    } font-black leading-snug tracking-normal drop-shadow-[0_3px_6px_rgba(0,0,0,0.95)]`}
+                    style={{
+                      WebkitTextStroke: isGoldBox ? '0px transparent' : '0.6px #000',
+                    }}
+                  >
+                    {activeSubtitle.words.map((w, idx) => {
+                      const isCurrentWord =
+                        relTime >= w.startSec && relTime <= w.endSec;
+                      return (
+                        <span
+                          key={`${activeSubtitle.id}-${idx}`}
+                          className={`inline-block mx-0.5 transition-all duration-100 ${
+                            isCurrentWord
+                              ? `${highlightTextClass} ${
+                                  isKineticBold
+                                    ? 'scale-125 -translate-y-0.5 drop-shadow-[0_4px_10px_rgba(245,166,35,0.45)]'
+                                    : isWordPop
+                                      ? 'scale-115 -translate-y-0.5'
+                                      : 'scale-105'
+                                }`
+                              : 'text-white'
+                          }`}
+                        >
+                          {w.word}
+                        </span>
+                      );
+                    })}
+                  </p>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Fan Page Watermark Handle inside Safe Zone */}
@@ -625,27 +709,42 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
           className="w-full accent-amber-500"
         />
 
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={togglePlay}
-              aria-label={playing ? 'توقف پیش‌نمایش' : 'پخش پیش‌نمایش'}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-[#F5A623] px-3.5 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-400 transition-colors"
+              aria-label={playing && !hookLoopMode ? 'توقف پیش‌نمایش' : 'پخش پیش‌نمایش'}
+              className="studio-btn-3d inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-[#F5A623] px-3.5 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-400 transition-colors"
             >
-              {playing ? (
+              {playing && !hookLoopMode ? (
                 <Pause className="h-4 w-4" aria-hidden="true" />
               ) : (
                 <Play className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>{playing ? 'توقف' : 'پخش پیش‌نمایش'}</span>
+              <span>{playing && !hookLoopMode ? 'توقف' : 'پخش پیش‌نمایش'}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="hook-5s-test-btn"
+              onClick={toggleHook5sTest}
+              title="تست لوپ ۵ ثانیه ابتدایی قلاب قبل از رندر نهایی"
+              className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-extrabold transition-colors ${
+                hookLoopMode && playing
+                  ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
+                  : 'border-amber-500/45 bg-amber-500/12 text-amber-200 hover:bg-amber-500/20'
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+              <span>{hookLoopMode && playing ? 'توقف لوپ ۵ث' : 'تست ۵ ثانیه قلاب'}</span>
             </button>
 
             <button
               type="button"
               onClick={resetPlayhead}
               aria-label="بازگشت به ابتدای کلیپ"
-              className="inline-flex min-h-[42px] min-w-[42px] items-center justify-center rounded-lg border border-white/[0.1] bg-[#090C12] text-slate-200 hover:border-amber-400/50 transition-colors"
+              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-white/[0.1] bg-[#090C12] text-slate-200 hover:border-amber-400/50 transition-colors"
             >
               <RotateCcw className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -655,7 +754,7 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
             type="button"
             onClick={() => setMuted((m) => !m)}
             aria-label={muted ? 'وصل صدای پیش‌نمایش' : 'قطع صدای پیش‌نمایش'}
-            className="inline-flex min-h-[42px] min-w-[42px] items-center justify-center rounded-lg border border-white/[0.1] bg-[#090C12] text-slate-200 hover:border-amber-400/50 transition-colors"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-white/[0.1] bg-[#090C12] text-slate-200 hover:border-amber-400/50 transition-colors"
           >
             {muted ? (
               <VolumeX className="h-4 w-4 text-rose-400" aria-hidden="true" />

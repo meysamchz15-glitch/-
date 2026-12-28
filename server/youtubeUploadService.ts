@@ -281,3 +281,63 @@ export async function fetchYouTubeVideoStats(
     title: item.snippet?.title,
   }));
 }
+
+const YT_COMMENT_THREADS_URL =
+  'https://www.googleapis.com/youtube/v3/commentThreads?part=snippet';
+
+export async function postFirstYouTubeComment(params: {
+  accessToken: string;
+  videoId: string;
+  commentText: string;
+}): Promise<{ ok: true; commentId: string } | { ok: false; error: string }> {
+  const cleanText = params.commentText.trim();
+  if (!cleanText) {
+    return { ok: false, error: 'متن کامنت اول خالی است.' };
+  }
+
+  try {
+    const res = await fetch(YT_COMMENT_THREADS_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({
+        snippet: {
+          videoId: params.videoId,
+          topLevelComment: {
+            snippet: {
+              textOriginal: cleanText.slice(0, 9500),
+            },
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const data = (await res.json().catch(() => ({}))) as {
+      id?: string;
+      error?: { message?: string };
+    };
+
+    if (!res.ok || !data.id) {
+      return {
+        ok: false,
+        error:
+          data.error?.message ||
+          `ثبت خودکار کامنت اول ناموفق بود (${res.status}) — از دکمه کپی متن کامنت پین استفاده کنید.`,
+      };
+    }
+
+    return { ok: true, commentId: data.id };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'خطای شبکه هنگام ثبت خودکار کامنت اول یوتیوب.',
+    };
+  }
+}
+

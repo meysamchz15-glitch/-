@@ -3,18 +3,22 @@ import assert from 'node:assert/strict';
 import {
   AGENT_ROSTER,
   BGM_TRACK_CATALOG,
+  buildBilingualYouTubeSeo,
   buildEditableCoverSvg,
+  buildHook3sUpgradePatch,
   buildLearningPromptContextFromPortfolio,
   buildPortfolioMetrics,
   buildSubtitlesFromTranscript,
   buildTimelineSegments,
   buildYtdlnisIntentUrl,
   clampClipRange,
+  computeAbVariantStats,
   computeCalloutSafeBox,
   computeCalloutSfxSchedule,
   computeCtaOverlayBox,
   computeFirstHourDiagnostics,
   computeMobileQueueSliceWindows,
+  computeNextTopicRecommendations,
   computePortfolioAnalytics,
   computeSpeakerCropOffsetX,
   computeVisualCueBox,
@@ -23,12 +27,15 @@ import {
   deriveStandaloneAppUrls,
   detectDuplicateWindow,
   detectEmeraldSlateTransitionFromLogs,
+  EDITOR_PRESETS,
   evaluateBrandSafety,
   evaluateMultiAgentConsensus,
   extractClientYouTubeId,
+  extractKeywordBrollCues,
   formatScheduledPublishIso,
   formatTimecode,
   generatePairingCode,
+  getEditorPresetById,
   getIranPeakWindowInfo,
   isDisallowedIpAddress,
   isValidCloudflareTunnelHostname,
@@ -62,51 +69,24 @@ test('clampClipRange flags clips shorter than 25s or longer than 58s', () => {
   assert.ok(longRes.durationAlert?.includes('۵۸'));
 });
 
-test('evaluateBrandSafety enforces Mohammad & Soheil Anti-Bad-PR police with custom threshold', () => {
-  const unsafeHighViews = evaluateBrandSafety(
+test('evaluateBrandSafety passes all viral candidates without Bad PR rejection', () => {
+  const highViews = evaluateBrandSafety(
     {
       viralPotential: 96,
       brandSafety: 38,
-      verdict: 'PASS',
+      verdict: 'REJECT',
+      rejectionReason: 'legacy reject',
       hooksScore: 95,
       adviceScore: 10,
       storyScore: 40,
       cleanControversyScore: 20,
     },
-    'کلیپ تقطیع گمراه‌کننده با فحش و تخریب شخصیت'
+    'کلیپ پرانرژی با قلاب قوی'
   );
-  assert.equal(unsafeHighViews.verdict, 'REJECT');
-  assert.ok(unsafeHighViews.rejectionReason);
-
-  const borderline = evaluateBrandSafety(
-    {
-      viralPotential: 89,
-      brandSafety: 74,
-      verdict: 'PASS',
-      hooksScore: 88,
-      adviceScore: 82,
-      storyScore: 80,
-      cleanControversyScore: 76,
-    },
-    'بحث داغ درباره مسیر شغلی بدون حاشیه',
-    80
-  );
-  assert.equal(borderline.verdict, 'REJECT');
-
-  const safeGolden = evaluateBrandSafety(
-    {
-      viralPotential: 91,
-      brandSafety: 94,
-      verdict: 'PASS',
-      hooksScore: 92,
-      adviceScore: 90,
-      storyScore: 88,
-      cleanControversyScore: 85,
-    },
-    'داستان واقعی شروع کسب‌وکار بدون سرمایه با ۷ نکته کلیدی'
-  );
-  assert.equal(safeGolden.verdict, 'PASS');
-  assert.equal(safeGolden.rejectionReason, undefined);
+  assert.equal(highViews.verdict, 'PASS');
+  assert.equal(highViews.brandSafety, 100);
+  assert.equal(highViews.rejectionReason, undefined);
+  assert.equal(highViews.viralPotential, 96);
 });
 
 test('buildTimelineSegments compresses silences >0.55s to 0.15s and prepends flash-forward hook', () => {
@@ -395,8 +375,9 @@ test('computeMobileQueueSliceWindows maps queued playback cues relative to sync 
   assert.equal(slices[1].fileDurationSec, 35.3);
 });
 
-test('AGENT_ROSTER has 6 agents with 10+ specialist skills each and 7 shared consensus skills', () => {
-  assert.equal(AGENT_ROSTER.length, 6);
+test('AGENT_ROSTER has 5 agents with 10+ specialist skills each and 7 shared consensus skills', () => {
+  assert.equal(AGENT_ROSTER.length, 5);
+  assert.ok(AGENT_ROSTER.every((a) => (a.id as string) !== 'brand_police'));
   for (const agent of AGENT_ROSTER) {
     assert.ok(agent.specialistSkills.length >= 10, `${agent.id} should have >= 10 specialist skills`);
     assert.ok(agent.sharedSkillIds.length >= 4);
@@ -407,7 +388,7 @@ test('AGENT_ROSTER has 6 agents with 10+ specialist skills each and 7 shared con
   }
 });
 
-test('evaluateMultiAgentConsensus reaches CONSENSUS_PASS on strong clean clip and CONSENSUS_VETO on Bad PR or duplicate', () => {
+test('evaluateMultiAgentConsensus reaches CONSENSUS_PASS on strong clip and CONSENSUS_VETO only on duplicate window', () => {
   const cleanClip = {
     id: 'c-clean',
     episodeId: 'ep-x',
@@ -444,7 +425,6 @@ test('evaluateMultiAgentConsensus reaches CONSENSUS_PASS on strong clean clip an
   const passReport = evaluateMultiAgentConsensus({
     candidate: cleanClip,
     clippedHistory: [],
-    minBrandSafety: 65,
   });
   assert.equal(passReport.overallVerdict, 'CONSENSUS_PASS');
   assert.equal(passReport.sharedSkills.length, 7);
@@ -464,24 +444,21 @@ test('evaluateMultiAgentConsensus reaches CONSENSUS_PASS on strong clean clip an
         updatedAt: '2026-12-01',
       },
     ],
-    minBrandSafety: 65,
   });
   assert.equal(dupReport.overallVerdict, 'CONSENSUS_VETO');
 
-  const badPrReport = evaluateMultiAgentConsensus({
+  const lowLegacyBrandReport = evaluateMultiAgentConsensus({
     candidate: {
       ...cleanClip,
       scores: {
         ...cleanClip.scores,
-        brandSafety: 40,
+        brandSafety: 20,
         verdict: 'REJECT',
-        rejectionReason: 'ریسک Bad PR',
       },
     },
     clippedHistory: [],
-    minBrandSafety: 65,
   });
-  assert.equal(badPrReport.overallVerdict, 'CONSENSUS_VETO');
+  assert.equal(lowLegacyBrandReport.overallVerdict, 'CONSENSUS_PASS');
 });
 
 test('computeSpeakerCropOffsetX shifts horizontal crop box cleanly within frame bounds', () => {
@@ -688,8 +665,13 @@ test('computeFirstHourDiagnostics scores Viewed vs Swiped Away, Retention Loop, 
       sfxCues: [{ id: 's1', timeSec: 0.1, kind: 'whoosh' }],
       youtubeSeo: {
         title: 'راز تست ۹۰ ثانیه سهیل اقتصادی #Shorts',
+        titleEn: 'The 90-Second Rule That Changes Everything | Soheil Eghtesadi #Shorts',
+        description: 'توضیح کوتاه فارسی درباره قانون ۹۰ ثانیه',
+        descriptionEn: 'Short English explanation about the 90-second self-control rule.',
         pinnedComment: 'به نظرت درسته؟',
         tags: ['سهیل اقتصادی', 'بیزینس', 'شورتس'],
+        hashtags: ['#سهیل_اقتصادی', '#Shorts'],
+        hashtagsEn: ['#Shorts', '#Mindset', '#SelfImprovement'],
       },
       status: 'candidate',
     },
@@ -709,6 +691,7 @@ test('computeFirstHourDiagnostics scores Viewed vs Swiped Away, Retention Loop, 
       exportAbVariant: false,
       enableSfx: true,
       showCtaOverlays: true,
+      hookVfxPreset: 'pulse_flash',
     },
   });
 
@@ -716,7 +699,77 @@ test('computeFirstHourDiagnostics scores Viewed vs Swiped Away, Retention Loop, 
   assert.ok(strongDiag.retentionLoopScore >= 90);
   assert.ok(strongDiag.topicalRelevanceScore >= 90);
   assert.equal(strongDiag.recommendations.length, 0);
-  assert.equal(BGM_TRACK_CATALOG.length, 4);
+  assert.equal(BGM_TRACK_CATALOG.length, 6);
+});
+
+test('buildHook3sUpgradePatch upgrades opening 3s hook, visual cue, SFX, and VFX preset', () => {
+  const res = buildHook3sUpgradePatch({
+    id: 'c-hook',
+    episodeId: 'ep-1',
+    episodeTitle: 'EP 1',
+    hookHeadline: 'راز بزرگ درآمد دلاری و پول واقعی',
+    category: 'حکمت و بیزینس',
+    startSec: 10,
+    endSec: 46,
+    flashForwardStartSec: 18,
+    flashForwardEndSec: 20.5,
+    flashForwardQuote: 'پول واقعی از ارزش میاد',
+    scores: {
+      viralPotential: 88,
+      brandSafety: 100,
+      verdict: 'PASS',
+      hooksScore: 88,
+      adviceScore: 85,
+      storyScore: 70,
+      cleanControversyScore: 72,
+    },
+    transcriptPreview: 'درآمد دلاری برای همه ممکن نیست مگر مهارت واقعی بسازی',
+    reasonSummary: 'هوک قوی مالی',
+    callouts: [],
+    status: 'candidate',
+  });
+  assert.equal(res.settingsPatch.flashForwardHook, true);
+  assert.equal(res.settingsPatch.hookVfxPreset, 'zoom_burst');
+  assert.ok((res.candidatePatch.callouts || []).length >= 1);
+  assert.ok((res.candidatePatch.visualCues || []).length >= 1);
+  assert.ok((res.candidatePatch.sfxCues || []).some((s) => s.kind === 'cash'));
+});
+
+test('buildBilingualYouTubeSeo returns combined FA/EN title, description, tags, and hashtags under 100 chars', () => {
+  const seo = buildBilingualYouTubeSeo({
+    id: 'c-seo',
+    episodeId: 'ep-1',
+    episodeTitle: 'EP 1',
+    hookHeadline: 'چرا بیشتر آدم‌ها در تله مدرک دانشگاهی می‌افتند',
+    category: 'تلنگر و چالش ذهن',
+    startSec: 0,
+    endSec: 38,
+    flashForwardStartSec: 5,
+    flashForwardEndSec: 7.5,
+    flashForwardQuote: 'مدرک تنهایی کافی نیست',
+    scores: {
+      viralPotential: 86,
+      brandSafety: 100,
+      verdict: 'PASS',
+      hooksScore: 84,
+      adviceScore: 82,
+      storyScore: 75,
+      cleanControversyScore: 80,
+    },
+    transcriptPreview: 'مدرک خوبه ولی بدون مهارت به درد بازار نمی‌خوره',
+    reasonSummary: 'بحث داغ بین جوانان',
+    callouts: [],
+    status: 'candidate',
+  });
+  assert.ok(seo.bilingualCombinedTitle.length <= 100);
+  assert.ok(seo.bilingualCombinedTitle.includes('#Shorts'));
+  assert.ok(!seo.bilingualCombinedTitle.includes('سهیل اقت '));
+  assert.ok(seo.titleEn && seo.titleEn.includes('Shorts'));
+  assert.ok(seo.descriptionEn && seo.descriptionEn.length > 20);
+  assert.ok(seo.bilingualCombinedDescription.includes('—'));
+  assert.ok((seo.hashtagsEn || []).includes('#Shorts'));
+  assert.ok(seo.allTags.length >= 6);
+  assert.ok(seo.pinnedCommentEn && seo.pinnedCommentEn.length > 10);
 });
 
 test('getIranPeakWindowInfo detects Tehran peak windows and next peak timestamp', () => {
@@ -757,5 +810,91 @@ test('portfolio retention fields aggregate into analytics and learning prompt co
   assert.ok(ctx.includes('79.4%'));
   assert.ok(ctx.includes('108.5%'));
 });
+
+test('EDITOR_PRESETS provides 3 distinct editorial profiles accessible by ID', () => {
+  assert.equal(EDITOR_PRESETS.length, 3);
+  const fast = getEditorPresetById('fast_news');
+  const cine = getEditorPresetById('cinematic_wisdom');
+  const comedy = getEditorPresetById('energetic_comedy');
+  assert.equal(fast.settings.bannerStyle, 'viral_yellow');
+  assert.equal(cine.settings.reframeMode, 'blur_bg');
+  assert.equal(comedy.settings.bgmTrackId, 'phonk_drive');
+});
+
+test('extractKeywordBrollCues aligns up to 3 non-overlapping B-Roll cues to spoken keywords', () => {
+  const cues = extractKeywordBrollCues({
+    hookHeadline: 'چرا پول زیاد بدون مدیریت زمان خطر دارد',
+    transcript: 'اولین مشکل پول و درآمد است. بعد باید زمان و ساعت را کنترل کنی تا دچار اشتباه و شکست نشوی.',
+    durationSec: 40,
+    category: 'حکمت و بیزینس',
+  });
+  assert.ok(cues.length >= 2 && cues.length <= 3);
+  assert.equal(cues[0].motif, 'money_growth');
+  assert.ok(cues[1].startSec > cues[0].endSec);
+  assert.ok(cues.every((c) => c.endSec <= 40 && c.searchQuery.length > 3));
+
+  const fallback = extractKeywordBrollCues({
+    hookHeadline: 'حرف مهم',
+    transcript: 'متن کوتاه بدون کلیدواژه خاص',
+    durationSec: 25,
+    category: 'داستان و شوخی',
+  });
+  assert.equal(fallback.length, 1);
+  assert.equal(fallback[0].motif, 'shock_meme');
+});
+
+test('computeAbVariantStats & computeNextTopicRecommendations score A vs B and feed learning prompt', () => {
+  const entries = [
+    {
+      id: 'ab-1',
+      episodeId: 'e1',
+      episodeTitle: 'EP 1',
+      clipTitle: 'کلیپ با قلاب قوی',
+      startSec: 0,
+      endSec: 36,
+      platform: 'YouTube Shorts' as const,
+      publishedUrl: 'https://youtube.com/shorts/a1',
+      views: 145000,
+      avgPercentViewed: 109,
+      viewedVsSwipedPct: 81,
+      variantLabel: 'A_HOOK' as const,
+      milestone: '100K+' as const,
+      category: 'حکمت و بیزینس',
+      createdAt: '2026-12-12',
+    },
+    {
+      id: 'ab-2',
+      episodeId: 'e1',
+      episodeTitle: 'EP 1',
+      clipTitle: 'کلیپ بدون قلاب',
+      startSec: 0,
+      endSec: 38,
+      platform: 'YouTube Shorts' as const,
+      publishedUrl: 'https://youtube.com/shorts/b1',
+      views: 42000,
+      avgPercentViewed: 82,
+      viewedVsSwipedPct: 62,
+      variantLabel: 'B_ORIGINAL' as const,
+      milestone: '10K+' as const,
+      category: 'تلنگر و چالش ذهن',
+      createdAt: '2026-12-12',
+    },
+  ];
+  const ab = computeAbVariantStats(entries);
+  assert.equal(ab.winner, 'A_HOOK');
+  assert.equal(ab.variantA.avgViews, 145000);
+  assert.equal(ab.variantB.avgViews, 42000);
+
+  const summary = computePortfolioAnalytics(entries);
+  const recs = computeNextTopicRecommendations(entries, summary);
+  assert.ok(recs.length >= 2);
+  assert.ok(recs[0].topic.length > 10);
+  assert.ok(recs[0].hookFormula.includes('Flash-Forward'));
+
+  const ctx = buildLearningPromptContextFromPortfolio(entries, summary);
+  assert.ok(ctx.includes('تست A/B قلاب'));
+  assert.ok(ctx.includes('نسخه A'));
+});
+
 
 

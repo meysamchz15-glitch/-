@@ -71,11 +71,20 @@ export const PWAInstallButton: React.FC = () => {
           }
         }}
         aria-label="نصب اپلیکیشن روی موبایل"
-        className="inline-flex h-8 sm:h-9 w-8 sm:w-auto items-center justify-center gap-1.5 rounded-lg border border-white/[0.1] bg-[#0E131D] px-0 sm:px-3 text-xs font-bold text-slate-200 hover:border-amber-400/55 hover:text-amber-300 transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+        className={`inline-flex h-11 sm:h-9 ${
+          isInstallable && !isInIframe
+            ? 'px-2.5 sm:px-3 border-emerald-500/60 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+            : 'w-11 sm:w-auto px-0 sm:px-3 border-white/[0.1] bg-[#0E131D] text-slate-200 hover:border-amber-400/55 hover:text-amber-300'
+        } items-center justify-center gap-1.5 rounded-lg border text-xs font-bold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400`}
       >
-        <Download className="h-3.5 w-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-        <span className="hidden sm:inline">
-          {isInstallable && !isInIframe ? 'نصب روی موبایل' : 'نسخه موبایل (PWA)'}
+        <Download
+          className={`h-4 w-4 sm:h-3.5 sm:w-3.5 shrink-0 ${
+            isInstallable && !isInIframe ? 'text-emerald-400' : 'text-amber-400'
+          }`}
+          aria-hidden="true"
+        />
+        <span className={isInstallable && !isInIframe ? 'inline text-[11px] sm:text-xs' : 'hidden sm:inline'}>
+          {isInstallable && !isInIframe ? 'نصب اپ' : 'نسخه موبایل (PWA)'}
         </span>
       </button>
 
@@ -110,18 +119,18 @@ export const PWAInstallButton: React.FC = () => {
                 </button>
               </div>
 
-              {/* Why Chrome installed AI Studio */}
+              {/* Why Chrome installed AI Studio or Shortcut */}
               <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 space-y-1.5 text-xs text-amber-100 leading-relaxed">
                 <p className="font-extrabold flex items-center gap-1.5 text-amber-300">
                   <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
                     {isInIframe
                       ? 'شما الان داخل قاب Google AI Studio هستید!'
-                      : 'چرا قبلاً کل Google AI Studio نصب می‌شد؟'}
+                      : 'نکته مهم برای نصب کامل در منوی برنامه‌های گوشی:'}
                   </span>
                 </p>
                 <p className="text-[11px] text-amber-100/90">
-                  وقتی نوار آدرس کروم روی <span dir="ltr" className="font-mono-num">aistudio.google.com/apps/...</span> باشد، گزینه «افزودن میانبر / نصب» خودِ سایت Google AI Studio را نصب می‌کند نه اپلیکیشن را. برای نصب خودِ استودیو، حتماً لینک مستقیم زیر را باز کنید و از همان تب جدید نصب بزنید.
+                  برای اینکه استودیو به‌صورت اپلیکیشن مستقل در منوی برنامه‌ها (App Drawer) نصب شود و فقط میانبر کروم نشود: اول از لینک مستقیم زیر باز کنید تا نوار آدرس روی <span dir="ltr" className="font-mono-num">run.app</span> باشد، سپس از دکمه سبز <strong>«نصب اپ»</strong> در نوار بالا یا گزینه <strong>«نصب برنامه / Install app»</strong> در Chrome اصلی استفاده کنید (در مرورگرهای آزمایشی مثل Chrome Beta یا دامنه‌های قفل‌شده با لاگین، اگر آیکون با نشان کوچک کروم ساخته شد، میانبر قبلی را حذف و با Chrome اصلی یا لینک منتشرشده نصب کنید).
                 </p>
               </div>
 
@@ -241,12 +250,12 @@ export const PWAInstallButton: React.FC = () => {
               ) : (
                 <div className="rounded-xl border border-white/[0.08] bg-[#090C12] p-3.5 space-y-2 text-xs text-slate-300 leading-relaxed">
                   <p className="font-bold text-amber-300">
-                    مراحل نصب روی گوشی اندروید (Chrome / Chrome Beta):
+                    مراحل نصب واقعی در منوی برنامه‌های گوشی (اندروید):
                   </p>
                   <ol className="list-decimal pr-4 space-y-1.5 text-[11px]">
-                    <li>دکمه <strong>«کپی لینک مستقیم»</strong> یا <strong>«باز کردن مستقیم»</strong> را بزنید تا نوار آدرس مرورگر به <span dir="ltr" className="font-mono-num">run.app</span> ختم شود (نه <span dir="ltr">aistudio.google.com</span>).</li>
-                    <li>منوی سه نقطه کروم را بزنید و گزینه <strong>Add to Home screen / ایجاد میانبر</strong> را انتخاب کنید تا فقط خودِ استودیو با آیکون مستقل روی گوشی اضافه شود.</li>
-                    <li><strong>بدون کارت بانکی و تحریم:</strong> استفاده از این لینک مستقیم و لینک اشتراک <span dir="ltr">ais-pre</span> کاملاً رایگان است و نیازی به Publish پولی نیست. (اگر روزی خواستید اپ را روی سرور شخصی خودتان ببرید، چون تدوین ویدیو به FFmpeg نیاز دارد، باید روی هاست Node.js / Docker باشد.)</li>
+                    <li>اگر قبلاً میانبر کروم‌نشان روی صفحه دارید آن را پاک کنید و صفحه را یک بار کامل رفرش کنید تا سرویس‌ورکر جدید بارگذاری شود.</li>
+                    <li>دکمه سبز <strong>«نصب اپ»</strong> در نوار بالای همین برنامه (یا دکمه «نصب مستقیم PWA» در پایین) را بزنید تا پنجره نصب واقعی اندروید باز شود (اگر منوی کروم را باز کردید، فقط زمانی نصب واقعی انجام می‌شود که نام کوتاه <strong>«کلیپر سهیل»</strong> با گزینه <strong>Install app / نصب برنامه</strong> نمایش داده شود).</li>
+                    <li>اگر روی <strong>Chrome Beta</strong> باز کرده‌اید و باز هم نشان کروم روی آیکون آمد، با <strong>Google Chrome</strong> اصلی نصب کنید تا WebAPK واقعی در منوی برنامه‌ها ساخته شود.</li>
                   </ol>
                 </div>
               )}

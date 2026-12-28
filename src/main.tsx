@@ -47,32 +47,25 @@ if (typeof window !== 'undefined') {
 }
 
 if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
-  if (import.meta.env.PROD) {
-    registerSW({
-      immediate: true,
-      onRegisterError(err) {
-        pushClientLog({
-          source: 'client',
-          level: 'warning',
-          stage: 'سرویس‌ورکر PWA',
-          title: 'ثبت سرویس‌ورکر انجام نشد',
-          detail: err instanceof Error ? err.message : 'ثبت سرویس‌ورکر در این مرورگر/قاب مسدود است.',
-        });
-      },
-    });
-  } else {
-    // Clean up any stale dev service worker (e.g. /dev-sw.js) left from earlier builds
-    navigator.serviceWorker
-      .getRegistrations()
-      .then((regs) => {
-        for (const reg of regs) {
-          if (reg.active?.scriptURL.includes('dev-sw.js') || reg.installing?.scriptURL.includes('dev-sw.js')) {
-            void reg.unregister();
-          }
-        }
-      })
-      .catch(() => {});
+  let inIframe = false;
+  try {
+    inIframe = window.self !== window.top;
+  } catch {
+    inIframe = true;
   }
+  registerSW({
+    immediate: true,
+    onRegisterError(err) {
+      if (inIframe) return;
+      pushClientLog({
+        source: 'client',
+        level: 'warning',
+        stage: 'سرویس‌ورکر PWA',
+        title: 'ثبت سرویس‌ورکر انجام نشد',
+        detail: err instanceof Error ? err.message : 'ثبت سرویس‌ورکر در این مرورگر/قاب مسدود است.',
+      });
+    },
+  });
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

@@ -21,6 +21,7 @@ import {
   buildYtdlnisIntentUrl,
   normalizeAndExtractBridgeTunnelUrl,
 } from '../utils/clipMath';
+import { getBridgeLatencyGrade } from '../utils/termuxBridge';
 
 interface MobileCaptureModalProps {
   open: boolean;
@@ -74,6 +75,7 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedOffline, setCopiedOffline] = useState(false);
   const [copiedRestart, setCopiedRestart] = useState(false);
+  const [copiedUnlock, setCopiedUnlock] = useState(false);
   const [tunnelInput, setTunnelInput] = useState(bridge.tunnelUrl || '');
   const [tunnelStatusMsg, setTunnelStatusMsg] = useState<string | null>(null);
   const [tunnelWarningMsg, setTunnelWarningMsg] = useState<string | null>(null);
@@ -91,6 +93,15 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
       setTunnelInput(serverTunnelUrl);
     }
   }, [serverTunnelUrl, tunnelInput]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -150,6 +161,14 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
     void navigator.clipboard?.writeText(quickRestartCommand);
     setCopiedRestart(true);
     setTimeout(() => setCopiedRestart(false), 1800);
+  };
+
+  const termuxUnlockCommand =
+    'pkill -9 apt apt-get dpkg || true; dpkg --configure -a; DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -o Dpkg::Options::="--force-confold" && apt-get install -y libc++ nodejs ffmpeg';
+  const handleCopyUnlockCommand = () => {
+    void navigator.clipboard?.writeText(termuxUnlockCommand);
+    setCopiedUnlock(true);
+    setTimeout(() => setCopiedUnlock(false), 1800);
   };
 
   const handleConnectTunnel = async (e: React.FormEvent) => {
@@ -276,6 +295,9 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
       aria-modal="true"
       aria-labelledby="mobile-capture-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="my-auto w-full max-w-2xl rounded-2xl border border-slate-800 bg-[#131720] shadow-2xl overflow-hidden">
         {/* Header */}
@@ -405,7 +427,7 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
                   </h3>
                   <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[11px]">
                     {online ? (
-                      <span className="inline-flex items-center gap-1 text-emerald-400 font-bold">
+                      <span className="inline-flex flex-wrap items-center gap-1.5 text-emerald-400 font-bold">
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                         <span>
                           {healthCheck?.mode === 'local_direct'
@@ -415,6 +437,24 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
                               : 'متصل و آماده دریافت خودکار'}
                           {healthCheck?.latencyMs ? ` (${healthCheck.latencyMs}ms)` : ''}
                         </span>
+                        {(() => {
+                          const grade = getBridgeLatencyGrade(healthCheck?.latencyMs);
+                          if (!grade) return null;
+                          const colorClass =
+                            grade.grade === 'fast'
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                              : grade.grade === 'ok'
+                                ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                                : 'border-rose-500/40 bg-rose-500/15 text-rose-200';
+                          return (
+                            <span
+                              title={grade.advice}
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${colorClass}`}
+                            >
+                              {grade.label}
+                            </span>
+                          );
+                        })()}
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 text-slate-400">
@@ -683,14 +723,27 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
 
             <details className="rounded-lg border border-slate-800 bg-[#131720] px-3 py-2 text-xs">
               <summary className="cursor-pointer font-bold text-slate-300 select-none py-1">
-                راهنمای مرحله‌به‌مرحله Termux (یک‌بار اجرا)
+                راهنمای مرحله‌به‌مرحله Termux (یک‌بار اجرا) + رفع قفل apt و خطای node/ffmpeg
               </summary>
               <ol className="mt-2 space-y-1.5 pr-4 list-decimal text-[11px] text-slate-300 leading-relaxed border-t border-slate-800/80 pt-2">
                 <li>برنامه <strong>Termux</strong> (نسخه F-Droid یا GitHub) را روی گوشی نصب کنید.</li>
                 <li>برای بسته نشدن در پس‌زمینه سامسونگ A10، نوتیفیکیشن Termux را بکشید و <strong>Acquire wakelock</strong> را بزنید.</li>
-                <li>دکمه طلایی <strong>«کپی اسکریپت کامل Termux»</strong> را بزنید، داخل Termux پیست و Enter کنید.</li>
-                <li>پس از نمایش لینک <span dir="ltr">trycloudflare.com</span> در ترموکس، اگر جفت‌سازی خودکار نشد همان لینک را در کادر بالا وارد و «اتصال تانل» را بزنید تا وضعیت سبز شود.</li>
+                <li>دکمه طلایی <strong>«کپی اسکریپت جدید Termux»</strong> را بزنید، داخل Termux پیست و Enter کنید.</li>
+                <li>اگر خطای <span dir="ltr" className="font-mono-num text-amber-300">Waiting for cache lock</span>، <span dir="ltr" className="font-mono-num text-amber-300">CANNOT LINK EXECUTABLE "node"</span> یا <span dir="ltr" className="font-mono-num text-amber-300">Errors were encountered while processing: ffmpeg</span> دیدید: همین اسکریپت جدید آن را خودکار با آپدیت <span dir="ltr">libc++</span> رفع می‌کند (یا یک‌بار دستور ترمیم زیر را بزنید و دوباره اسکریپت را اجرا کنید):</li>
               </ol>
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-slate-700 bg-black/60 px-2.5 py-1.5">
+                <code dir="ltr" className="overflow-x-auto text-[10px] font-mono-num text-amber-300 select-all">
+                  {termuxUnlockCommand}
+                </code>
+                <button
+                  type="button"
+                  data-testid="copy-termux-unlock-btn"
+                  onClick={handleCopyUnlockCommand}
+                  className="shrink-0 rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-slate-200 hover:bg-slate-700"
+                >
+                  {copiedUnlock ? 'کپی شد' : 'کپی دستور ترمیم'}
+                </button>
+              </div>
             </details>
           </section>
         </div>

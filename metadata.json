@@ -1,6 +1,6 @@
 {
   "name": "استودیو کلیپر وایرال سهیل اقتصادی | Soheil Viral Clipper Studio",
-  "description": "موتور هوشمند تبدیل پادکست‌های سهیل اقتصادی به کلیپ‌های ۹:۱۶ وایرال با زیرنویس کینتیک فارسی، فیلتر ضد Bad PR و رندر واقعی FFmpeg",
+  "description": "موتور هوشمند تبدیل پادکست‌های سهیل اقتصادی به کلیپ‌های ۹:۱۶ وایرال با قلاب ۳ ثانیه، زیرنویس کینتیک فارسی، سئوی دوزبانه و رندر واقعی FFmpeg",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
