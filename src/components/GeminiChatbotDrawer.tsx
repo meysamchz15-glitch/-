@@ -5,6 +5,7 @@ import {
   Copy,
   Send,
   Sparkles,
+  Trash2,
   Wrench,
   X,
 } from 'lucide-react';
@@ -35,6 +36,46 @@ const QUICK_PROMPTS = [
   '۳ تیتر قلاب +100K بنویس',
 ];
 
+const CHAT_STORAGE_KEY = 'soheil_studio_chat_history_v1';
+
+const WELCOME_MESSAGE: ChatMessage = {
+  id: 'welcome',
+  role: 'assistant',
+  text: 'سلام! من دستیار هوشمند و مهندس عیب‌یاب استودیوی سهیل اقتصادی هستم. تمام گفتگوهای ما در حافظه دائمی ذخیره می‌شود تا بعد از رفرش یا بستن اپ هیچ نکته‌ای فراموش نشود.',
+  timestamp: new Date().toISOString(),
+};
+
+function readLocalChatHistory(): ChatMessage[] {
+  try {
+    const raw = window.localStorage.getItem(CHAT_STORAGE_KEY);
+    if (!raw) return [WELCOME_MESSAGE];
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed
+        .filter((m): m is ChatMessage =>
+          Boolean(m && typeof m === 'object' && 'id' in m && 'text' in m && 'role' in m)
+        )
+        .slice(-120);
+    }
+  } catch {
+    // ignore corrupted localStorage
+  }
+  return [WELCOME_MESSAGE];
+}
+
+function mergeChatHistories(localList: ChatMessage[], remoteList: ChatMessage[]): ChatMessage[] {
+  const byId = new Map<string, ChatMessage>();
+  for (const m of [...remoteList, ...localList]) {
+    if (!m?.id || !m?.text) continue;
+    if (m.id === 'welcome' && (remoteList.length > 1 || localList.length > 1)) continue;
+    byId.set(m.id, m);
+  }
+  const merged = Array.from(byId.values()).sort((a, b) =>
+    String(a.timestamp || '').localeCompare(String(b.timestamp || ''))
+  );
+  return merged.length > 0 ? merged.slice(-120) : [WELCOME_MESSAGE];
+}
+
 export const GeminiChatbotDrawer: React.FC<GeminiChatbotDrawerProps> = ({
   contextSummary,
   open,
@@ -47,19 +88,85 @@ export const GeminiChatbotDrawer: React.FC<GeminiChatbotDrawerProps> = ({
   const [sending, setSending] = useState(false);
   const [executingActionId, setExecutingActionId] = useState<string | null>(null);
   const [copiedReportId, setCopiedReportId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      text: 'سلام! من دستیار هوشمند و مهندس عیب‌یاب استودیوی سهیل اقتصادی هستم. هم می‌توانم درباره قلاب ۳ ثانیه، وایرال‌شدن و سئوی دوزبانه کمک کنم، و هم لاگ‌های زنده خطا، ترموکس و اتوپایلت را عیب‌یابی کنم.',
-      timestamp: new Date().toISOString(),
-    },
-  ]);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [memorySynced, setMemorySynced] = useState(false);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => readLocalChatHistory());
 
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const lastHandledReqIdRef = useRef<string | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
+  const hydratedServerRef = useRef(false);
   messagesRef.current = messages;
+
+  // Hydrate persistent memory from server once on mount & merge with localStorage
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/chat/history')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { messages?: ChatMessage[] } | null) => {
+        if (cancelled) return;
+        hydratedServerRef.current = true;
+        if (data?.messages && Array.isArray(data.messages) && data.messages.length > 0) {
+          setMessages((prev) => {
+            const merged = mergeChatHistories(prev, data.messages!);
+            try {
+              window.localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(merged));
+            } catch {
+              // ignore storage quota errors
+            }
+            return merged;
+          });
+          setMemorySynced(true);
+        } else {
+          setMemorySynced(true);
+        }
+      })
+      .catch(() => {
+        hydratedServerRef.current = true;
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Persist every conversation update immediately to localStorage and server DB
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(messages.slice(-120)));
+    } catch {
+      // ignore quota error
+    }
+    if (!hydratedServerRef.current) return;
+    const timer = window.setTimeout(() => {
+      fetch('/api/chat/history', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: messages.slice(-120) }),
+      })
+        .then(() => setMemorySynced(true))
+        .catch(() => {
+          // localStorage still preserves history offline
+        });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [messages]);
+
+  const handleClearChatHistory = () => {
+    if (!confirmClear) {
+      setConfirmClear(true);
+      window.setTimeout(() => setConfirmClear(false), 3500);
+      return;
+    }
+    setConfirmClear(false);
+    const reset = [{ ...WELCOME_MESSAGE, timestamp: new Date().toISOString() }];
+    setMessages(reset);
+    try {
+      window.localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(reset));
+    } catch {
+      // ignore
+    }
+    void fetch('/api/chat/history', { method: 'DELETE' }).catch(() => {});
+  };
 
   useEffect(() => {
     if (open) {
@@ -234,21 +341,47 @@ export const GeminiChatbotDrawer: React.FC<GeminiChatbotDrawerProps> = ({
         className="flex h-[min(520px,calc(100vh-6rem))] w-[min(395px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-2xl border border-slate-700 bg-[#131720] shadow-2xl"
       >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 bg-[#0B0D12] px-4 py-3">
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-amber-400" aria-hidden="true" />
-            <span className="text-xs font-extrabold text-slate-100">
-              مشاور وایرال و عیب‌یاب هوشمند استودیو
-            </span>
+        <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-[#0B0D12] px-3.5 py-2.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <Sparkles className="h-4 w-4 text-amber-400 shrink-0" aria-hidden="true" />
+              <span className="text-xs font-extrabold text-slate-100 truncate">
+                مشاور و عیب‌یاب هوشمند
+              </span>
+            </div>
+            <div
+              data-testid="chat-memory-status"
+              className="text-[10px] text-emerald-300/90 mt-0.5 truncate"
+            >
+              {memorySynced
+                ? `حافظه دائمی فعال (${messages.filter((m) => m.id !== 'welcome').length} پیام ذخیره‌شده)`
+                : 'ذخیره‌سازی خودکار روی مرورگر و سرور'}
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="بستن دستیار"
-            className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-md text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              data-testid="clear-chat-history-btn"
+              onClick={handleClearChatHistory}
+              aria-label="پاک‌سازی تاریخچه گفتگو"
+              className={`min-h-[30px] inline-flex items-center gap-1 rounded-md px-2 text-[10px] font-bold transition-colors ${
+                confirmClear
+                  ? 'bg-rose-500 text-white'
+                  : 'text-slate-400 hover:bg-slate-800 hover:text-rose-300'
+              }`}
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              {confirmClear && <span>تایید پاک‌سازی</span>}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="بستن دستیار"
+              className="min-h-[32px] min-w-[32px] flex items-center justify-center rounded-md text-slate-400 hover:bg-slate-800 hover:text-slate-100"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         {/* Messages */}
@@ -300,20 +433,21 @@ export const GeminiChatbotDrawer: React.FC<GeminiChatbotDrawerProps> = ({
                 </div>
               )}
 
-              {/* Copyable AI Studio Bug Report Card */}
+              {/* Copyable AI Studio Bug Report Card (collapsed by default to keep UI clean) */}
               {m.role === 'assistant' && m.escalationReport && (
-                <div
+                <details
                   data-testid="ai-studio-escalation-card"
-                  className="rounded-xl border border-amber-500/35 bg-[#090C12] p-2.5 space-y-2"
+                  className="rounded-xl border border-amber-500/30 bg-[#090C12] p-2.5"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-bold text-amber-300">
-                      گزارش کامل فنی (آماده کپی برای AI Studio)
-                    </span>
+                  <summary className="cursor-pointer flex items-center justify-between gap-2 text-[11px] font-bold text-amber-300 list-none">
+                    <span>جزئیات فنی (آماده کپی برای عیب‌یابی)</span>
                     <button
                       type="button"
-                      onClick={() => handleCopyReport(m.id, m.escalationReport!)}
-                      className="inline-flex min-h-[28px] items-center gap-1 rounded-md bg-amber-500 px-2.5 text-[10px] font-extrabold text-slate-950 hover:bg-amber-400"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        handleCopyReport(m.id, m.escalationReport!);
+                      }}
+                      className="inline-flex min-h-[26px] items-center gap-1 rounded-md bg-amber-500 px-2 text-[10px] font-extrabold text-slate-950 hover:bg-amber-400"
                     >
                       {copiedReportId === m.id ? (
                         <>
@@ -323,15 +457,15 @@ export const GeminiChatbotDrawer: React.FC<GeminiChatbotDrawerProps> = ({
                       ) : (
                         <>
                           <Copy className="h-3 w-3" aria-hidden="true" />
-                          <span>کپی گزارش</span>
+                          <span>کپی</span>
                         </>
                       )}
                     </button>
-                  </div>
-                  <pre className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-black/50 p-2 text-[10px] text-slate-300 leading-relaxed">
+                  </summary>
+                  <pre className="mt-2 max-h-28 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-black/50 p-2 text-[10px] text-slate-300 leading-relaxed">
                     {m.escalationReport}
                   </pre>
-                </div>
+                </details>
               )}
             </div>
           ))}

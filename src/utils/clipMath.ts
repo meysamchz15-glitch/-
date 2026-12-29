@@ -22,6 +22,7 @@ import type {
   PortfolioAnalyticsBucket,
   PortfolioAnalyticsSummary,
   PortfolioEntry,
+  PromptTuningConfig,
   SfxCue,
   SfxKind,
   SharedConsensusSkillDef,
@@ -1609,14 +1610,111 @@ export function computeCtaOverlayBox(index = 0): {
   width: number;
   height: number;
 } {
-  // Clears top banner (y=114..310), right Shorts action rail (x<880), and bottom subtitles (y=1165)
-  const y = index % 2 === 0 ? 1052 : 962;
+  // Strictly clears top hook banner (y=114..310), right Shorts action rail (x<880), and bottom subtitles (y=1165)
+  const y = index % 2 === 0 ? 1052 : 956;
   return {
     x: SHORTS_SAFE_ZONE.safeLeftX,
     y,
-    width: 410,
-    height: 86,
+    width: 448,
+    height: 88,
   };
+}
+
+export const CTA_STICKER_LABELS: Record<CtaOverlayCue['kind'], string> = {
+  like: 'اگه برات مفید بود لایک یادت نره',
+  pinned_comment: 'جواب سوال کامنت پین‌شده رو بنویس',
+  comment: 'نظر خودت رو همین پایین کامنت کن',
+  share: 'این رو بفرست برای یک دوست یا عزیز',
+  subscribe: 'برای شورتس‌های بیشتر سابسکرایب کن',
+  bell: 'زنگوله رو بزن و روی «همه» بذار',
+};
+
+/**
+ * Schedules all 6 engagement CTA stickers at high-retention, non-overlapping
+ * moments strictly after the 3-second hook and away from callouts / visual cues.
+ */
+export function buildProCtaStickerSchedule(params: {
+  durationSec: number;
+  callouts?: GraphicCallout[];
+  visualCues?: VisualCue[];
+  pinnedQuestion?: string;
+}): CtaOverlayCue[] {
+  const safeDur = Math.max(18, Number(params.durationSec || 40));
+  const blocked: Array<{ start: number; end: number }> = [];
+  for (const co of params.callouts || []) {
+    blocked.push({ start: Math.max(0, co.startSec - 0.3), end: co.endSec + 0.3 });
+  }
+  for (const vc of params.visualCues || []) {
+    blocked.push({ start: Math.max(0, vc.startSec - 0.3), end: vc.endSec + 0.3 });
+  }
+
+  const slotPlan: Array<{ kind: CtaOverlayCue['kind']; ratio: number; len: number }> = [
+    { kind: 'like', ratio: 0.2, len: 2.8 },
+    { kind: 'pinned_comment', ratio: 0.36, len: 3.1 },
+    { kind: 'comment', ratio: 0.52, len: 2.8 },
+    { kind: 'share', ratio: 0.67, len: 2.9 },
+    { kind: 'subscribe', ratio: 0.8, len: 3.0 },
+    { kind: 'bell', ratio: 0.9, len: 2.7 },
+  ];
+
+  const placed: CtaOverlayCue[] = [];
+  const minStart = 3.6;
+  const maxEnd = safeDur - 0.4;
+
+  const overlapsAny = (s: number, e: number, extra: Array<{ start: number; end: number }>) => {
+    for (const b of blocked) {
+      if (s < b.end && e > b.start) return true;
+    }
+    for (const p of extra) {
+      if (s < p.end + 0.25 && e > p.start - 0.25) return true;
+    }
+    return false;
+  };
+
+  for (let i = 0; i < slotPlan.length; i++) {
+    const slot = slotPlan[i];
+    const len = Math.min(slot.len, Math.max(1.8, (safeDur - minStart) / 7.5));
+    const idealStart = Math.max(minStart, Math.min(maxEnd - len, safeDur * slot.ratio));
+    const prevEnd = placed.length > 0 ? placed[placed.length - 1].endSec + 0.35 : minStart;
+    let chosenStart = Math.max(idealStart, prevEnd);
+
+    const existing = placed.map((c) => ({ start: c.startSec, end: c.endSec }));
+    // Probe small shifts forward/backward to dodge callouts & visual cues
+    if (overlapsAny(chosenStart, chosenStart + len, existing)) {
+      let found: number | null = null;
+      for (const delta of [0.6, -0.6, 1.2, -1.2, 1.8, 2.4, 3.0]) {
+        const cand = Number((chosenStart + delta).toFixed(1));
+        if (cand >= Math.max(minStart, prevEnd) && cand + len <= maxEnd) {
+          if (!overlapsAny(cand, cand + len, existing)) {
+            found = cand;
+            break;
+          }
+        }
+      }
+      if (found !== null) {
+        chosenStart = found;
+      }
+    }
+
+    if (chosenStart + 1.2 > maxEnd) continue;
+    const finalStart = Number(chosenStart.toFixed(1));
+    const finalEnd = Number(Math.min(maxEnd, chosenStart + len).toFixed(1));
+
+    const label =
+      slot.kind === 'pinned_comment' && params.pinnedQuestion?.trim()
+        ? `کامنت پین‌شده: ${params.pinnedQuestion.trim().slice(0, 22)}`
+        : CTA_STICKER_LABELS[slot.kind];
+
+    placed.push({
+      id: `cta-pro-${slot.kind}-${i + 1}`,
+      kind: slot.kind,
+      label,
+      startSec: finalStart,
+      endSec: finalEnd,
+    });
+  }
+
+  return placed;
 }
 
 export function deriveDefaultEditorCues(params: {
@@ -1725,7 +1823,7 @@ export function computeCalloutSfxSchedule(params: {
       events.push({ timeSec: Number(vc.startSec.toFixed(2)), kind: 'ding' });
     }
   }
-  for (const cta of (params.ctaOverlays || []).slice(0, 2)) {
+  for (const cta of (params.ctaOverlays || []).slice(0, 6)) {
     if (cta.startSec >= 0 && cta.startSec < params.totalOutputSec - 0.3) {
       events.push({ timeSec: Number(cta.startSec.toFixed(2)), kind: 'pop' });
     }
@@ -2186,6 +2284,439 @@ export function getIranPeakWindowInfo(nowMs = Date.now()): IranPeakWindowInfo {
     nextPeakTimeStr,
     nextPeakLabel,
   };
+}
+
+export interface IranScheduleSlot {
+  index: number;
+  publishAtIso: string;
+  tehranDayFa: string;
+  tehranDateFa: string;
+  tehranTimeStr: string;
+  windowLabelFa: string;
+  reasonFa: string;
+  expectedBoostPct: number;
+  isWeekend: boolean;
+}
+
+const PERSIAN_WEEKDAYS = [
+  'یکشنبه',
+  'دوشنبه',
+  'سه‌شنبه',
+  'چهارشنبه',
+  'پنجشنبه',
+  'جمعه',
+  'شنبه',
+] as const;
+
+/**
+ * Generates an exact spaced posting schedule tuned for Iran Standard Time
+ * (Asia/Tehran, fixed UTC+03:30 year-round) peak YouTube Shorts viewing windows.
+ */
+export function buildIranTehranPublishPlan(
+  count: number,
+  options?: { nowMs?: number }
+): IranScheduleSlot[] {
+  const safeCount = Math.max(0, Math.min(12, Math.floor(count)));
+  if (safeCount === 0) return [];
+
+  const IRST_OFFSET_MS = 3.5 * 3600 * 1000;
+  const nowMs = options?.nowMs ?? Date.now();
+  // Ensure every recommended schedule timestamp is at least 30 minutes in the future
+  const minUtcMs = nowMs + 30 * 60 * 1000;
+  const baseIrst = new Date(nowMs + IRST_OFFSET_MS);
+  const startYear = baseIrst.getUTCFullYear();
+  const startMonth = baseIrst.getUTCMonth();
+  const startDay = baseIrst.getUTCDate();
+
+  const weekdayWindows = [
+    {
+      hour: 13,
+      minute: 15,
+      windowLabelFa: 'پیک ناهار ایران',
+      reasonFa: 'زمان استراحت کاری و مرور سریع شورتس‌ها در موبایل',
+      expectedBoostPct: 91,
+    },
+    {
+      hour: 17,
+      minute: 45,
+      windowLabelFa: 'پیک عصرگاهی',
+      reasonFa: 'پایان ساعت کاری و دانشگاه و اوج ترافیک شبکه اجتماعی',
+      expectedBoostPct: 93,
+    },
+    {
+      hour: 20,
+      minute: 30,
+      windowLabelFa: 'پیک طلایی شب تهران',
+      reasonFa: 'بالاترین نرخ بازدید، کامنت و اشتراک‌گذاری کاربران ایران',
+      expectedBoostPct: 98,
+    },
+    {
+      hour: 22,
+      minute: 15,
+      windowLabelFa: 'پیک آخر شب',
+      reasonFa: 'ریتنشن بالا قبل از خواب و تماشای کامل شورتس‌های تفکربرانگیز',
+      expectedBoostPct: 95,
+    },
+  ];
+
+  const weekendWindows = [
+    {
+      hour: 14,
+      minute: 0,
+      windowLabelFa: 'پیک ظهر تعطیل',
+      reasonFa: 'فعالیت بالای کاربران در پنجشنبه و جمعه بعدازظهر',
+      expectedBoostPct: 93,
+    },
+    {
+      hour: 18,
+      minute: 30,
+      windowLabelFa: 'پیک غروب تعطیلات',
+      reasonFa: 'افزایش بازدید ویدیوهای انگیزشی، مالی و داستانی',
+      expectedBoostPct: 95,
+    },
+    {
+      hour: 21,
+      minute: 0,
+      windowLabelFa: 'پیک طلایی شب تعطیل',
+      reasonFa: 'اوج حضور مخاطبان فارسی‌زبان با بالاترین تعامل اولیه',
+      expectedBoostPct: 99,
+    },
+    {
+      hour: 23,
+      minute: 0,
+      windowLabelFa: 'پیک شب‌نشینی آخر هفته',
+      reasonFa: 'بیشترین میانگین زمان تماشا برای ویدیوهای جنجالی و چالشی',
+      expectedBoostPct: 94,
+    },
+  ];
+
+  const slots: IranScheduleSlot[] = [];
+  for (let dayOffset = 0; dayOffset < 10 && slots.length < safeCount; dayOffset++) {
+    const dayProbe = new Date(Date.UTC(startYear, startMonth, startDay + dayOffset, 12, 0, 0));
+    const y = dayProbe.getUTCFullYear();
+    const m = dayProbe.getUTCMonth();
+    const d = dayProbe.getUTCDate();
+    const utcDow = dayProbe.getUTCDay(); // 0=Sun..6=Sat; Iran weekend = Thu(4), Fri(5)
+    const isWeekend = utcDow === 4 || utcDow === 5;
+    const windows = isWeekend ? weekendWindows : weekdayWindows;
+
+    for (const win of windows) {
+      if (slots.length >= safeCount) break;
+      const targetUtcMs = Date.UTC(y, m, d, win.hour, win.minute, 0) - IRST_OFFSET_MS;
+      if (targetUtcMs < minUtcMs) continue;
+
+      const targetDate = new Date(targetUtcMs);
+      let tehranDateFa = `${y}/${String(m + 1).padStart(2, '0')}/${String(d).padStart(2, '0')}`;
+      try {
+        tehranDateFa = new Intl.DateTimeFormat('fa-IR', {
+          timeZone: 'Asia/Tehran',
+          month: 'short',
+          day: 'numeric',
+        }).format(targetDate);
+      } catch {
+        // Fallback already set above
+      }
+      const tehranTimeStr = `${String(win.hour).padStart(2, '0')}:${String(win.minute).padStart(2, '0')}`;
+      slots.push({
+        index: slots.length,
+        publishAtIso: targetDate.toISOString(),
+        tehranDayFa: PERSIAN_WEEKDAYS[utcDow] || 'امروز',
+        tehranDateFa,
+        tehranTimeStr,
+        windowLabelFa: win.windowLabelFa,
+        reasonFa: win.reasonFa,
+        expectedBoostPct: win.expectedBoostPct,
+        isWeekend,
+      });
+    }
+  }
+
+  return slots;
+}
+
+export type ZenQuickEditPresetId = 'viral_energy' | 'balanced_podcast' | 'max_shock';
+
+export function buildZenQuickEditPresetPatch(presetId: ZenQuickEditPresetId): {
+  label: string;
+  settingsPatch: Partial<EditorSettings>;
+} {
+  if (presetId === 'balanced_podcast') {
+    return {
+      label: 'متعادل پادکستی',
+      settingsPatch: {
+        flashForwardHook: false,
+        jumpCutSilence: true,
+        dynamicPunchZoom: false,
+        enableSfx: false,
+        showCallouts: true,
+        showVisualCues: false,
+        showCtaOverlays: true,
+        hookVfxPreset: 'cinematic_vignette',
+        hookIntensity: 0.75,
+        activePresetId: 'cinematic_wisdom',
+      },
+    };
+  }
+  if (presetId === 'max_shock') {
+    return {
+      label: 'شوک وایرال حداکثری',
+      settingsPatch: {
+        flashForwardHook: true,
+        jumpCutSilence: true,
+        dynamicPunchZoom: true,
+        enableSfx: true,
+        showCallouts: true,
+        showVisualCues: true,
+        showCtaOverlays: true,
+        hookVfxPreset: 'rgb_glitch',
+        hookIntensity: 1.4,
+        bgmVolumePct: 16,
+        activePresetId: 'energetic_comedy',
+      },
+    };
+  }
+  // Default: user-selected combo of fast viral 2.5s cold-open + punchy zoom + SFX + rich callouts + -14 LUFS loudness
+  return {
+    label: 'ریتم سریع + پرانرژی',
+    settingsPatch: {
+      flashForwardHook: true,
+      jumpCutSilence: true,
+      dynamicPunchZoom: true,
+      normalizeLufs: true,
+      enableSfx: true,
+      showCallouts: true,
+      showVisualCues: true,
+      showCtaOverlays: true,
+      hookVfxPreset: 'zoom_burst',
+      hookIntensity: 1.25,
+      bgmVolumePct: 12,
+      activePresetId: 'fast_news',
+    },
+  };
+}
+
+export interface AbTitlePair {
+  titleA: string;
+  titleB: string;
+  angleA: string;
+  angleB: string;
+}
+
+/**
+ * Generates 2 distinct high-CTR Persian title angles for A/B testing
+ * (direct/numeric punch vs curiosity/question challenge).
+ */
+export function buildAbTitlePair(candidate: {
+  hookHeadline: string;
+  youtubeSeo?: { title?: string; titleVariations?: string[] };
+}): AbTitlePair {
+  const base = String(candidate.hookHeadline || candidate.youtubeSeo?.title || 'نکته طلایی')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const seoAlt = candidate.youtubeSeo?.titleVariations?.find(
+    (v) => v && v.trim() && v.trim() !== base
+  );
+  const titleA = base.length > 68 ? `${base.slice(0, 65).trim()}…` : base;
+  let titleB = seoAlt ? seoAlt.trim() : '';
+  if (!titleB) {
+    if (/[؟?]$/.test(base)) {
+      titleB = `حقیقت درباره: ${base.replace(/[؟?]+$/, '')}`;
+    } else if (/اشتباه|خطر|نکن|هرگز|تله/.test(base)) {
+      titleB = `چرا ۹۰٪ مردم درگیر این می‌شوند؟ ${base.slice(0, 32).trim()}`;
+    } else {
+      titleB = `چرا هیچ‌کس این را نمی‌گوید؟ ${base.slice(0, 36).trim()}`;
+    }
+  }
+  return {
+    titleA,
+    titleB: titleB.length > 70 ? `${titleB.slice(0, 67).trim()}…` : titleB,
+    angleA: 'تیتر مستقیم و کوبنده',
+    angleB: 'تیتر سوالی و کنجکاوی‌برانگیز',
+  };
+}
+
+export interface RelatedVideoHelper {
+  videoUrl: string;
+  videoId: string | null;
+  title: string;
+  studioStepsFa: string;
+  copyText: string;
+}
+
+/**
+ * Builds a 1-tap Related Video reference helper to funnel Shorts viewers
+ * into the full source episode inside YouTube Studio.
+ */
+export function buildRelatedVideoHelper(
+  episodeUrl?: string | null,
+  episodeTitle?: string | null
+): RelatedVideoHelper | null {
+  const cleanUrl = String(episodeUrl || '').trim();
+  if (!cleanUrl) return null;
+  const videoId = extractClientYouTubeId(cleanUrl);
+  const cleanTitle = String(episodeTitle || 'اپیزود کامل پادکست').trim();
+  return {
+    videoUrl: cleanUrl,
+    videoId,
+    title: cleanTitle,
+    studioStepsFa:
+      'در یوتیوب استودیو ← بخش Content ← Shorts ← انتخاب شورت ← Related video ← جستجوی عنوان اپیزود کامل.',
+    copyText: `${cleanTitle}\n${cleanUrl}`,
+  };
+}
+
+export interface RetentionWeightRecommendation {
+  hasEnoughData: boolean;
+  topCategory: string | null;
+  avgTopViews: number;
+  avgTopRetention: number;
+  reasonFa: string;
+  tuningPatch: Partial<PromptTuningConfig>;
+}
+
+/**
+ * Self-learning retention feedback: analyzes portfolio performance to suggest
+ * updated hook/controversy/advice/story weights for future Autopilot hunts.
+ */
+export function computeRetentionWeightRecommendation(
+  entries: Array<{
+    views?: number;
+    avgPercentViewed?: number;
+    viewedVsSwipedPct?: number;
+    category?: string;
+  }>,
+  currentTuning: PromptTuningConfig
+): RetentionWeightRecommendation {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return {
+      hasEnoughData: false,
+      topCategory: null,
+      avgTopViews: 0,
+      avgTopRetention: 0,
+      reasonFa: 'هنوز آمار منتشرشده‌ای ثبت نشده؛ بعد از اولین همگام‌سازی یوتیوب وزن‌ها خودکار بهینه می‌شوند.',
+      tuningPatch: {},
+    };
+  }
+
+  const byCat = new Map<string, { scoreSum: number; viewsSum: number; retSum: number; retCount: number; count: number }>();
+  for (const e of entries) {
+    const cat = (e.category || 'حکمت و بیزینس').trim();
+    const views = Number(e.views) || 0;
+    const ret = Number(e.avgPercentViewed) || 0;
+    const vvs = Number(e.viewedVsSwipedPct) || 0;
+    const composite = views * 0.001 + ret * 1.4 + vvs * 0.9;
+    const prev = byCat.get(cat) || { scoreSum: 0, viewsSum: 0, retSum: 0, retCount: 0, count: 0 };
+    byCat.set(cat, {
+      scoreSum: prev.scoreSum + composite,
+      viewsSum: prev.viewsSum + views,
+      retSum: prev.retSum + ret,
+      retCount: prev.retCount + (ret > 0 ? 1 : 0),
+      count: prev.count + 1,
+    });
+  }
+
+  let bestCat = 'حکمت و بیزینس';
+  let bestAvgScore = -1;
+  let bestStats = { viewsSum: 0, retSum: 0, retCount: 0, count: 1 };
+  for (const [cat, st] of byCat.entries()) {
+    const avg = st.scoreSum / Math.max(1, st.count);
+    if (avg > bestAvgScore) {
+      bestAvgScore = avg;
+      bestCat = cat;
+      bestStats = st;
+    }
+  }
+
+  const avgTopViews = Math.round(bestStats.viewsSum / Math.max(1, bestStats.count));
+  const avgTopRetention =
+    bestStats.retCount > 0 ? Math.round(bestStats.retSum / bestStats.retCount) : 0;
+
+  let tuningPatch: Partial<PromptTuningConfig>;
+  if (bestCat.includes('تلنگر') || bestCat.includes('چالش')) {
+    tuningPatch = {
+      hookWeight: 1.9,
+      controversyWeight: 1.85,
+      storyWeight: 1.1,
+      adviceWeight: 1.0,
+      hookSensitivity: Math.min(95, Math.max(currentTuning.hookSensitivity || 75, 86)),
+    };
+  } else if (bestCat.includes('داستان') || bestCat.includes('شوخی')) {
+    tuningPatch = {
+      hookWeight: 1.7,
+      storyWeight: 1.9,
+      controversyWeight: 1.25,
+      adviceWeight: 0.95,
+      hookSensitivity: Math.min(92, Math.max(currentTuning.hookSensitivity || 75, 80)),
+    };
+  } else {
+    tuningPatch = {
+      hookWeight: 1.7,
+      adviceWeight: 1.75,
+      controversyWeight: 1.45,
+      storyWeight: 1.3,
+      hookSensitivity: Math.min(92, Math.max(currentTuning.hookSensitivity || 75, 78)),
+    };
+  }
+
+  return {
+    hasEnoughData: true,
+    topCategory: bestCat,
+    avgTopViews,
+    avgTopRetention,
+    reasonFa: `بهترین عملکرد کانال در «${bestCat}» بوده (میانگین ${avgTopViews.toLocaleString('fa-IR')} بازدید${avgTopRetention > 0 ? ` · ${avgTopRetention}% ریتنشن` : ''})؛ وزن ایجنت‌ها روی همین الگو تنظیم می‌شود.`,
+    tuningPatch,
+  };
+}
+
+const PERSIAN_FILLER_TOKENS = new Set([
+  'اه',
+  'اِه',
+  'اِ',
+  'ااا',
+  'امم',
+  'اممم',
+  'اوم',
+  'اومم',
+  'هوم',
+  'آه',
+]);
+
+/**
+ * Strips hesitation filler tokens ("اِه", "امم", "ااا") from subtitle segments
+ * and word arrays to produce punchier, higher-retention Persian captions.
+ */
+export function stripPersianFillerWords(segments: SubtitleSegment[]): {
+  segments: SubtitleSegment[];
+  removedCount: number;
+} {
+  let removedCount = 0;
+  const cleaned = segments
+    .map((seg) => {
+      const nextWords = (seg.words || []).filter((w) => {
+        const norm = String(w.word || '')
+          .replace(/[،,.!?؟؛:«»"()]/g, '')
+          .trim();
+        const isFiller =
+          !norm ||
+          PERSIAN_FILLER_TOKENS.has(norm) ||
+          /^[اآه]{2,}$/.test(norm) ||
+          /^ا?م{2,}$/.test(norm);
+        if (isFiller) {
+          removedCount += 1;
+          return false;
+        }
+        return true;
+      });
+      if (nextWords.length === 0) return null;
+      return {
+        ...seg,
+        words: nextWords,
+        text: nextWords.map((w) => w.word).join(' '),
+      };
+    })
+    .filter((s): s is SubtitleSegment => Boolean(s));
+
+  return { segments: cleaned, removedCount };
 }
 
 /**
@@ -2829,6 +3360,123 @@ export function computeNextTopicRecommendations(
       confidenceScore: Math.max(72, 94 - idx * 7),
     };
   });
+}
+
+const PERSIAN_PROFANITY_PATTERNS: Array<{ label: string; regex: RegExp }> = [
+  {
+    label: 'فحش رکیک',
+    regex:
+      /(?:^|[\s،,.!؟:;()«»"'])(کیر|کس|کص|کون|گای|بگا|جنده|حرامزاده|حرومزاده|لاشی|مادرجنده|کسکش|کصکش|پدر\s*سگ|پدرسگ|گوه|گه|عوضی|کثافت|بی\s*شرف|بیشرف|بی\s*ناموس|بیناموس|فاک|motherfucker|fucking|fuck|shit|bitch|asshole|bastard)(?=$|[\s،,.!؟:;()«»"'])/giu,
+  },
+];
+
+export function maskPersianProfanity(text: string): { masked: string; hits: string[] } {
+  const input = String(text || '');
+  if (!input.trim()) return { masked: input, hits: [] };
+  const hitsSet = new Set<string>();
+  let output = input;
+  for (const { regex } of PERSIAN_PROFANITY_PATTERNS) {
+    output = output.replace(regex, (fullMatch, badWord: string) => {
+      if (badWord) {
+        hitsSet.add(badWord.trim());
+      }
+      const idx = fullMatch.indexOf(badWord);
+      if (idx < 0) return fullMatch;
+      return `${fullMatch.slice(0, idx)}***${fullMatch.slice(idx + badWord.length)}`;
+    });
+  }
+  return { masked: output, hits: Array.from(hitsSet) };
+}
+
+function parseVttTimestampToSec(raw: string): number {
+  const clean = raw.trim().replace(',', '.');
+  const parts = clean.split(':').map((p) => Number.parseFloat(p));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) {
+    return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 100) / 100;
+  }
+  if (parts.length === 2) {
+    return Math.round((parts[0] * 60 + parts[1]) * 100) / 100;
+  }
+  return Math.round(parts[0] * 100) / 100;
+}
+
+export function parseWebVttToTranscript(vttText: string): {
+  fullText: string;
+  segments: Array<{ startSec: number; endSec: number; text: string }>;
+} {
+  const raw = String(vttText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  if (!raw.trim()) return { fullText: '', segments: [] };
+
+  const blocks = raw.split(/\n{2,}/);
+  const rawSegments: Array<{ startSec: number; endSec: number; text: string }> = [];
+  let lastRawText = '';
+
+  for (const block of blocks) {
+    const lines = block
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+    const timingIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timingIdx < 0) continue;
+
+    const timingMatch = lines[timingIdx].match(
+      /(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3})/
+    );
+    if (!timingMatch) continue;
+
+    const startSec = parseVttTimestampToSec(timingMatch[1]);
+    const endSec = parseVttTimestampToSec(timingMatch[2]);
+    if (endSec <= startSec) continue;
+
+    const textLines = lines
+      .slice(timingIdx + 1)
+      .map((l) =>
+        l
+          .replace(/<[^>]+>/g, '')
+          .replace(/&nbsp;/gi, ' ')
+          .replace(/&amp;/gi, '&')
+          .replace(/&lt;/gi, '<')
+          .replace(/&gt;/gi, '>')
+          .replace(/\s+/g, ' ')
+          .trim()
+      )
+      .filter(Boolean);
+    const joined = textLines.join(' ').trim();
+    if (!joined) continue;
+
+    const prev = rawSegments[rawSegments.length - 1];
+    if (prev && (joined === prev.text || joined === lastRawText) && startSec <= prev.endSec + 1.5) {
+      prev.endSec = Math.max(prev.endSec, endSec);
+      lastRawText = joined;
+      continue;
+    }
+    const basePrev = lastRawText || prev?.text || '';
+    if (
+      prev &&
+      basePrev &&
+      joined.startsWith(basePrev) &&
+      joined.length > basePrev.length &&
+      startSec <= prev.endSec + 0.8
+    ) {
+      const suffix = joined.slice(basePrev.length).trim();
+      lastRawText = joined;
+      if (suffix) {
+        rawSegments.push({ startSec, endSec, text: suffix });
+      }
+      continue;
+    }
+
+    lastRawText = joined;
+    rawSegments.push({ startSec, endSec, text: joined });
+  }
+
+  const fullText = rawSegments
+    .map((s) => `[${Math.floor(s.startSec)}s] ${s.text}`)
+    .join('\n');
+
+  return { fullText, segments: rawSegments };
 }
 
 

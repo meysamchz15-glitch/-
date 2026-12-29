@@ -45,6 +45,7 @@ import type {
   ClipCandidate,
   ClippedHistoryRecord,
   EpisodeSummary,
+  LiveOperationProgress,
   MediaSourceInfo,
   MobileBridgeConfig,
   PromptTuningConfig,
@@ -62,6 +63,7 @@ import {
   sortCandidatesSmart,
 } from '../utils/clipMath';
 import { shouldReuseMediaSourceForYoutube } from '../utils/diagnostics';
+import { TUNING_PRESETS, clampSensitivity } from '../utils/thumbnailTuning';
 import heroBackdropImg from '../assets/images/studio_hero_backdrop_1797389138810.jpg';
 import { AutopilotProgressCard } from './AutopilotProgressCard';
 import type {
@@ -81,6 +83,7 @@ interface StepHuntProps {
   onChangeYoutubeUrl: (url: string) => void;
   mediaSource: MediaSourceInfo | null;
   uploadProgress: string | null;
+  liveProgress?: LiveOperationProgress | null;
   onUploadFile: (file: File) => void;
   onGenerateSample: () => void;
   analyzing: boolean;
@@ -161,6 +164,7 @@ export const StepHunt: React.FC<StepHuntProps> = ({
   onChangeYoutubeUrl,
   mediaSource,
   uploadProgress,
+  liveProgress = null,
   onUploadFile,
   onGenerateSample,
   analyzing,
@@ -843,7 +847,7 @@ export const StepHunt: React.FC<StepHuntProps> = ({
                         title="فقط صوت کم‌حجم را دریافت می‌کند و تایم‌کد شورتس‌ها را بدون دانلود کل ویدیو پیدا می‌کند"
                       >
                         <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>شکار سبک (فقط صدا)</span>
+                        <span>شکار فوق‌سریع (زیرنویس/صدا)</span>
                       </button>
                     )}
 
@@ -1260,11 +1264,11 @@ export const StepHunt: React.FC<StepHuntProps> = ({
                   className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-5 py-2 text-xs sm:text-sm font-bold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                 >
                   <Sparkles className="h-4 w-4" aria-hidden="true" />
-                  <span>{analyzing ? 'در حال شکار سبک...' : 'شکار سبک (فقط صدا از Termux)'}</span>
+                  <span>{analyzing ? 'در حال شکار سریع...' : 'شکار فوق‌سریع (زیرنویس / صدا)'}</span>
                 </button>
               </div>
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                این دکمه بدون دانلود کل ویدیو، فقط صوت کم‌حجم را از پل Termux می‌گیرد تا تایم شروع و پایان شورتس‌ها پیدا شود و سپس فقط همان تیکه‌ها در حافظه گوشی ذخیره شوند.
+                اول زیرنویس را در کمتر از ۲ ثانیه از Termux می‌گیرد (صفر دانلود!)؛ اگر زیرنویس نداشت، فقط صوت کم‌حجم ۳۲kbps را استخراج می‌کند و تایم شروع/پایان شورتس‌ها را پیدا می‌کند.
               </p>
             </div>
           )}
@@ -1391,6 +1395,36 @@ export const StepHunt: React.FC<StepHuntProps> = ({
             </div>
           )}
 
+          {/* Quick Clip Count Selector (3-6 Viral Shorts) */}
+          <div
+            data-testid="target-clip-count-selector"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#0B0D12] px-3 py-2"
+          >
+            <span className="text-[11px] font-bold text-slate-300">
+              تعداد شورتس پیشنهادی جیمینای (۳۵ تا ۵۲ ثانیه):
+            </span>
+            <div className="flex items-center gap-1.5">
+              {([3, 4, 5, 6] as const).map((cnt) => {
+                const active = (tuning.targetClipCount ?? 5) === cnt;
+                return (
+                  <button
+                    key={cnt}
+                    type="button"
+                    data-testid={`clip-count-${cnt}`}
+                    onClick={() => onChangeTuning({ targetClipCount: cnt })}
+                    className={`min-h-[30px] min-w-[36px] rounded-md border px-2 text-xs font-mono-num font-bold transition-colors ${
+                      active
+                        ? 'border-amber-400 bg-amber-500 text-slate-950'
+                        : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+                    }`}
+                  >
+                    {cnt}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Collapsed-by-default AI Prompt Tuning & Custom Instructions Drawer */}
           <div className="border-t border-slate-800/80 pt-3">
             <button
@@ -1425,6 +1459,39 @@ export const StepHunt: React.FC<StepHuntProps> = ({
                   </button>
                 </div>
 
+                <div className="space-y-2">
+                  <span className="block text-[11px] font-semibold text-slate-400">
+                    پریست‌های سریع شکار وایرال:
+                  </span>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    {TUNING_PRESETS.map((preset) => {
+                      const isActive =
+                        Math.abs(tuning.hookWeight - preset.config.hookWeight) < 0.05 &&
+                        Math.abs(tuning.controversyWeight - preset.config.controversyWeight) < 0.05 &&
+                        clampSensitivity(tuning.viralControversyThreshold, 68) ===
+                          preset.config.viralControversyThreshold;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          data-testid={`tuning-preset-${preset.id}`}
+                          onClick={() => onChangeTuning(preset.config)}
+                          className={`rounded-lg border px-3 py-2 text-right transition-colors ${
+                            isActive
+                              ? 'border-amber-400 bg-amber-500/15 text-amber-200'
+                              : 'border-slate-800 bg-[#111621] text-slate-300 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="text-xs font-extrabold">{preset.label}</div>
+                          <div className="mt-0.5 text-[10px] text-slate-400 leading-snug">
+                            {preset.description}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {(
                     [
@@ -1456,6 +1523,56 @@ export const StepHunt: React.FC<StepHuntProps> = ({
                   ))}
                 </div>
 
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 border-t border-slate-800/80 pt-3">
+                  <label className="space-y-1 text-xs text-slate-300">
+                    <div className="flex justify-between gap-2">
+                      <span>آستانه حساسیت تشخیص جنجال</span>
+                      <span className="font-mono-num text-emerald-300">
+                        {clampSensitivity(tuning.viralControversyThreshold, 68)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="controversy-threshold-slider"
+                      min={40}
+                      max={95}
+                      step={1}
+                      value={clampSensitivity(tuning.viralControversyThreshold, 68)}
+                      onChange={(e) =>
+                        onChangeTuning({ viralControversyThreshold: Number(e.target.value) })
+                      }
+                      className="w-full accent-emerald-500"
+                    />
+                    <span className="block text-[10px] text-slate-500">
+                      عدد کمتر = شکار تهاجمی‌تر تلنگر و بحث‌های چالشی
+                    </span>
+                  </label>
+
+                  <label className="space-y-1 text-xs text-slate-300">
+                    <div className="flex justify-between gap-2">
+                      <span>حساسیت قدرت قلاب ۳ ثانیه اول</span>
+                      <span className="font-mono-num text-amber-300">
+                        {clampSensitivity(tuning.hookSensitivity, 75)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      data-testid="hook-sensitivity-slider"
+                      min={40}
+                      max={95}
+                      step={1}
+                      value={clampSensitivity(tuning.hookSensitivity, 75)}
+                      onChange={(e) =>
+                        onChangeTuning({ hookSensitivity: Number(e.target.value) })
+                      }
+                      className="w-full accent-amber-500"
+                    />
+                    <span className="block text-[10px] text-slate-500">
+                      عدد بیشتر = سخت‌گیری بالاتر روی شوک و ضربه جمله شروع
+                    </span>
+                  </label>
+                </div>
+
                 <div className="space-y-1.5">
                   <label
                     htmlFor="custom-instructions-input"
@@ -1480,6 +1597,7 @@ export const StepHunt: React.FC<StepHuntProps> = ({
 
           {/* Feedback / Progress Strip */}
           {(Boolean(autopilotCheckpoint && !autopilotRunning) ||
+            Boolean(liveProgress?.active) ||
             uploadProgress ||
             autopilotStatus ||
             autopilotRunning ||
@@ -1539,7 +1657,56 @@ export const StepHunt: React.FC<StepHuntProps> = ({
                 onCancel={onCancelAutopilot}
                 onDismiss={onDismissAutopilotQueue}
               />
-              {uploadProgress && !autopilotTransfer && (
+              {liveProgress?.active && (
+                <div
+                  role="status"
+                  data-testid="live-operation-progress"
+                  className={`rounded-xl border p-3.5 space-y-2 ${
+                    liveProgress.tone === 'emerald'
+                      ? 'border-emerald-500/40 bg-emerald-500/10'
+                      : liveProgress.tone === 'sky'
+                        ? 'border-sky-500/40 bg-sky-500/10'
+                        : liveProgress.tone === 'rose'
+                          ? 'border-rose-500/40 bg-rose-500/10'
+                          : 'border-amber-500/40 bg-amber-500/10'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-extrabold text-slate-100">{liveProgress.title}</span>
+                    <span className="font-mono-num font-black text-amber-300">
+                      {Math.max(0, Math.min(100, Math.round(liveProgress.percent)))}%
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-900/90 border border-slate-700/60">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        liveProgress.tone === 'emerald'
+                          ? 'bg-emerald-400'
+                          : liveProgress.tone === 'sky'
+                            ? 'bg-sky-400'
+                            : liveProgress.tone === 'rose'
+                              ? 'bg-rose-400'
+                              : 'bg-amber-400'
+                      }`}
+                      style={{
+                        width: `${Math.max(4, Math.min(100, Math.round(liveProgress.percent)))}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                    <span className="truncate">{liveProgress.stage}</span>
+                    <div className="flex flex-wrap items-center gap-3 font-mono-num text-[10px] text-slate-200 shrink-0">
+                      {liveProgress.bytesText && <span>{liveProgress.bytesText}</span>}
+                      {liveProgress.speedText && <span className="text-emerald-300">{liveProgress.speedText}</span>}
+                      {liveProgress.etaText && <span>ETA {liveProgress.etaText}</span>}
+                      {typeof liveProgress.elapsedSec === 'number' && (
+                        <span>{Math.max(0, Math.round(liveProgress.elapsedSec))}s</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+              {uploadProgress && !autopilotTransfer && !liveProgress?.active && (
                 <div className="text-xs font-semibold text-amber-300">{uploadProgress}</div>
               )}
               {analyzeError && (
@@ -1740,7 +1907,7 @@ export const StepHunt: React.FC<StepHuntProps> = ({
               هنوز لحظه‌ای شکار نشده است
             </p>
             <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
-              از تب «Termux» فایل دانلودشده داخل پوشه <code dir="ltr" className="font-mono text-amber-300">Download/SoheilShorts</code> گوشی را انتخاب کنید، از «شکار سبک» فقط صوت بگیرید، یا از تب «شورتس آماده» فایل‌های برش‌خورده را آپلود گروهی کنید.
+              از تب «Termux» فایل دانلودشده داخل پوشه <code dir="ltr" className="font-mono text-amber-300">Download/SoheilShorts</code> گوشی را انتخاب کنید، از «شکار فوق‌سریع (زیرنویس/صدا)» بدون دانلود ویدیو تحلیل بگیرید، یا از تب «شورتس آماده» فایل‌های برش‌خورده را آپلود گروهی کنید.
             </p>
           </div>
         ) : (

@@ -8,6 +8,7 @@ import type {
   ClippedHistoryRecord,
   EditorSettings,
   EpisodeSummary,
+  LiveOperationProgress,
   MediaSourceInfo,
   MobileBridgeConfig,
   PortfolioEntry,
@@ -29,6 +30,8 @@ import {
   applyTransformativeConfigToSettings,
 } from './utils/transformativeShield';
 import {
+  buildBilingualYouTubeSeo,
+  buildProCtaStickerSchedule,
   buildSubtitlesFromTranscript,
   buildTimelineSegments,
   buildYtdlnisIntentUrl,
@@ -36,6 +39,7 @@ import {
   extractClientYouTubeId,
   rebaseCandidateToRecordedClip,
   resolveClipMediaSource,
+  stripPersianFillerWords,
 } from './utils/clipMath';
 import {
   isMediaSourceAllowedForCandidate,
@@ -50,6 +54,7 @@ import {
   fetchAudioBlobFromTermuxDirect,
   fetchClipBlobFromTermuxDirect,
   fetchTermuxAudioBlobFromPathDirect,
+  fetchTermuxCaptionsFromUrlDirect,
   fetchTermuxFilesDirect,
   fetchTermuxLightAudioFromUrlDirect,
   fetchTermuxSliceFromPathDirect,
@@ -61,6 +66,7 @@ import {
   probeTermuxEndpointDirect,
   probeTermuxFileDirect,
   probeTermuxWithAutoFallback,
+  runTermuxPreflightCheck,
   saveClipSectionToPhoneViaTermuxDirect,
   triggerTermuxDownloadDirect,
   uploadFormDataWithProgress,
@@ -79,6 +85,7 @@ import {
 } from './utils/autopilotQueue';
 import {
   beginClientLog,
+  installGlobalErrorCatcher,
   pushClientLog,
   refreshServerLogs,
   useStudioLogs,
@@ -105,6 +112,10 @@ import {
   connectYouTubeWithGoogle,
   getInMemoryYouTubeToken,
 } from './lib/youtubeAuth';
+import { DEFAULT_OPTIMIZED_TUNING } from './utils/thumbnailTuning';
+import { ZenStudioView } from './components/ZenStudioView';
+
+const UI_MODE_STORAGE_KEY = 'soheil_studio_ui_mode_v1';
 
 const LOCAL_BACKUP_KEY = 'soheil_viral_clipper_backup_v2';
 const ACTIVE_YTDL_CLIP_KEY = 'soheil_active_ytdl_clip';
@@ -132,17 +143,28 @@ const DEFAULT_SETTINGS: EditorSettings = {
   hookVfxPreset: 'pulse_flash',
   hookIntensity: 1.0,
   bgmVolumePct: 14,
+  prependCoverFrame02s: false,
 };
 
-const DEFAULT_TUNING: PromptTuningConfig = {
-  hookWeight: 1.0,
-  adviceWeight: 1.0,
-  storyWeight: 1.0,
-  controversyWeight: 1.0,
-  customInstructions: '',
-};
+const DEFAULT_TUNING: PromptTuningConfig = DEFAULT_OPTIMIZED_TUNING;
 
 export const App: React.FC = () => {
+  const [uiMode, setUiMode] = useState<'zen' | 'advanced'>(() => {
+    try {
+      const saved = window.localStorage.getItem(UI_MODE_STORAGE_KEY);
+      return saved === 'advanced' ? 'advanced' : 'zen';
+    } catch {
+      return 'zen';
+    }
+  });
+  const handleSetUiMode = (mode: 'zen' | 'advanced') => {
+    setUiMode(mode);
+    try {
+      window.localStorage.setItem(UI_MODE_STORAGE_KEY, mode);
+    } catch {
+      // ignore storage errors
+    }
+  };
   const [activeStep, setActiveStep] = useState<StudioStep>('hunt');
   const [episodes, setEpisodes] = useState<EpisodeSummary[]>([]);
   const [feedNotice, setFeedNotice] = useState('');
@@ -153,6 +175,7 @@ export const App: React.FC = () => {
   const [selectedTermuxFile, setSelectedTermuxFile] = useState<TermuxStorageFile | null>(null);
   const [mediaSource, setMediaSource] = useState<MediaSourceInfo | null>(null);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [liveProgress, setLiveProgress] = useState<LiveOperationProgress | null>(null);
 
   const [tuning, setTuning] = useState<PromptTuningConfig>(DEFAULT_TUNING);
   const [analyzing, setAnalyzing] = useState(false);
@@ -173,6 +196,99 @@ export const App: React.FC = () => {
   const [batchJobs, setBatchJobs] = useState<RenderJobResult[]>([]);
   const [batchSubmitting, setBatchSubmitting] = useState(false);
   const [generatingSocial, setGeneratingSocial] = useState(false);
+  const [autoUploadPrivateToYouTube, setAutoUploadPrivateToYouTube] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('soheil_auto_upload_private_yt_v1');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [autoUploadStatusMsg, setAutoUploadStatusMsg] = useState<string | null>(null);
+  const autoUploadingJobIdsRef = useRef<Set<string>>(new Set());
+
+  const handleToggleAutoUploadPrivate = (nextVal: boolean) => {
+    setAutoUploadPrivateToYouTube(nextVal);
+    try {
+      window.localStorage.setItem('soheil_auto_upload_private_yt_v1', nextVal ? '1' : '0');
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const uploadRenderedJobPrivately = useCallback(
+    async (job: RenderJobResult): Promise<{ ok: boolean; error?: string }> => {
+      if (!job.outputUrl || job.status !== 'done' || job.youtubePublish) {
+        return { ok: Boolean(job.youtubePublish) };
+      }
+      const token = getInMemoryYouTubeToken();
+      if (!token) {
+        return {
+          ok: false,
+          error: 'برای آپلود خودکار خصوصی، ابتدا حساب یوتیوب را در تب انتشار متصل کنید.',
+        };
+      }
+      if (autoUploadingJobIdsRef.current.has(job.jobId)) {
+        return { ok: false, error: 'در حال آپلود...' };
+      }
+      autoUploadingJobIdsRef.current.add(job.jobId);
+      try {
+        const matched = candidates.find((c) => c.id === job.clipId) ?? candidates[0] ?? null;
+        const seoPack = matched ? buildBilingualYouTubeSeo(matched) : null;
+        const combinedTitle = seoPack?.bilingualCombinedTitle || job.clipTitle || 'شورتس سهیل اقتصادی #Shorts';
+        const combinedDesc = seoPack?.bilingualCombinedDescription || job.clipTitle || '';
+        const tags = seoPack?.allTags || ['سهیل اقتصادی', 'Shorts'];
+        const firstCommentText = seoPack
+          ? [seoPack.pinnedComment, seoPack.pinnedCommentEn].filter(Boolean).join('\n\n')
+          : undefined;
+
+        setAutoUploadStatusMsg(`در حال آپلود خصوصی «${(job.clipTitle || job.clipId).slice(0, 28)}» در یوتیوب...`);
+        const res = await fetch('/api/youtube/publish', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            jobId: job.jobId,
+            outputUrl: job.outputUrl,
+            coverUrl: job.coverUrl,
+            title: combinedTitle,
+            description: combinedDesc,
+            tags,
+            categoryId: matched?.youtubeSeo?.categoryId || '22',
+            madeForKids: false,
+            privacyStatus: 'private',
+            postFirstComment: false,
+            firstCommentText,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.publish) {
+          throw new Error(data.error || 'آپلود خصوصی در یوتیوب ناموفق بود.');
+        }
+        const record = data.publish as YouTubePublishRecord;
+        setRenderJob((prev) =>
+          prev && prev.jobId === job.jobId ? { ...prev, youtubePublish: record } : prev
+        );
+        setBatchJobs((prev) =>
+          prev.map((j) => (j.jobId === job.jobId ? { ...j, youtubePublish: record } : j))
+        );
+        setAutoUploadStatusMsg(
+          `شورتس «${(job.clipTitle || job.clipId).slice(0, 24)}» به‌صورت خصوصی در یوتیوب ذخیره شد!`
+        );
+        window.setTimeout(() => setAutoUploadStatusMsg(null), 5000);
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'آپلود خصوصی ناموفق بود.';
+        setAutoUploadStatusMsg(`هشدار آپلود خصوصی: ${msg}`);
+        return { ok: false, error: msg };
+      } finally {
+        autoUploadingJobIdsRef.current.delete(job.jobId);
+      }
+    },
+    [candidates]
+  );
 
   const [clippedHistory, setClippedHistory] = useState<ClippedHistoryRecord[]>([]);
   const [portfolio, setPortfolio] = useState<PortfolioEntry[]>([]);
@@ -216,7 +332,7 @@ export const App: React.FC = () => {
   const [transformConfig, setTransformConfig] = useState<TransformativeEditConfig>(
     DEFAULT_TRANSFORMATIVE_CONFIG
   );
-  const [autopilotClipCount, setAutopilotClipCount] = useState<1 | 3 | 5>(3);
+  const [autopilotClipCount, setAutopilotClipCount] = useState<number>(3);
   const [pendingAutopilotLaunch, setPendingAutopilotLaunch] = useState<{
     mode: 'youtube' | 'local';
     termuxFile?: TermuxStorageFile;
@@ -287,6 +403,11 @@ export const App: React.FC = () => {
         renderPollTimerRef.current = null;
       }
     };
+  }, []);
+
+  useEffect(() => {
+    const cleanup = installGlobalErrorCatcher();
+    return () => cleanup();
   }, []);
 
   const {
@@ -1071,6 +1192,25 @@ export const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [batchJobs]);
 
+  // Automatically push newly completed Shorts privately to YouTube so nothing is lost on refresh/crash
+  useEffect(() => {
+    if (!autoUploadPrivateToYouTube || !getInMemoryYouTubeToken()) return;
+    const readyList: RenderJobResult[] = [];
+    if (renderJob?.status === 'done' && renderJob.outputUrl && !renderJob.youtubePublish) {
+      readyList.push(renderJob);
+    }
+    for (const j of batchJobs) {
+      if (j.status === 'done' && j.outputUrl && !j.youtubePublish && !readyList.some((r) => r.jobId === j.jobId)) {
+        readyList.push(j);
+      }
+    }
+    for (const job of readyList) {
+      if (!autoUploadingJobIdsRef.current.has(job.jobId)) {
+        void uploadRenderedJobPrivately(job);
+      }
+    }
+  }, [autoUploadPrivateToYouTube, renderJob, batchJobs, uploadRenderedJobPrivately]);
+
   const rebuildDefaultSubtitles = useCallback(
     (cand: ClipCandidate, edSettings: EditorSettings, src: MediaSourceInfo | null) => {
       if (cand.subtitles && cand.subtitles.length > 0) {
@@ -1641,20 +1781,30 @@ export const App: React.FC = () => {
       return [];
     }
     const ytId = extractClientYouTubeId(targetUrl);
+    const startedAt = Date.now();
+    const elapsed = () => (Date.now() - startedAt) / 1000;
     setAnalyzing(true);
     setAnalyzeError(null);
-    setUploadProgress('در حال شکار سبک (فقط صوت کم‌حجم، بدون دانلود کل ویدیو) از Termux...');
+    setUploadProgress('در حال اتصال مستقیم به Termux (127.0.0.1:8787)...');
+    setLiveProgress({
+      active: true,
+      title: 'شکار فوق‌سریع شورتس (صفر دانلود کامل)',
+      stage: 'مرحله ۱/۳: بررسی اتصال محلی 127.0.0.1:8787...',
+      percent: 10,
+      elapsedSec: 0,
+      tone: 'sky',
+    });
     const opLog = beginClientLog({
       source: 'termux',
-      stage: 'شکار سبک (بدون دانلود ویدیو)',
-      title: 'استخراج فقط صوت برای یافتن تایم‌کد شورتس‌ها',
+      stage: 'شکار سبک (زیرنویس -> صدا)',
+      title: 'استخراج زیرنویس یا صوت کم‌حجم برای یافتن تایم‌کد شورتس‌ها',
       detail: targetUrl,
-      endpoint: '/light-hunt-audio',
+      endpoint: '/captions -> /light-hunt-audio',
     });
     try {
       const probe = await probeTermuxWithAutoFallback({
         tunnelUrl: mobileBridge.tunnelUrl,
-        localTimeoutMs: 1200,
+        localTimeoutMs: 1100,
         tunnelTimeoutMs: 2500,
       });
       const bridgeBase =
@@ -1664,58 +1814,167 @@ export const App: React.FC = () => {
             ? probe.browserTunnel.baseUrl
             : null;
       if (!bridgeBase || !mobileBridge.pairingCode) {
-        throw new Error('برای شکار سبک بدون دانلود کل ویدیو، پل Termux گوشی باید روشن و متصل باشد.');
+        throw new Error('برای شکار سریع بدون دانلود کل ویدیو، پل Termux گوشی باید روشن و متصل باشد (NO_TUNNEL=1 bash ~/soheil.sh).');
       }
 
-      const audioBlob = await fetchTermuxLightAudioFromUrlDirect({
-        baseUrl: bridgeBase,
-        pairingCode: mobileBridge.pairingCode,
-        youtubeUrl: targetUrl,
-        timeoutMs: 150000,
+      // Fast Path: Try /captions (zero-download, <2s) before falling back to /light-hunt-audio
+      let nextList: ClipCandidate[] = [];
+      let epKey = ytId || targetUrl;
+      let usedCaptions = false;
+
+      setLiveProgress({
+        active: true,
+        title: 'شکار فوق‌سریع شورتس (صفر دانلود)',
+        stage: 'مرحله ۲/۳: دریافت زیرنویس تایم‌کددار از Termux (بدون دانلود ویدیو)...',
+        percent: 32,
+        elapsedSec: elapsed(),
+        tone: 'sky',
       });
-
-      setUploadProgress(
-        `صوت سبک دریافت شد (${(audioBlob.size / (1024 * 1024)).toFixed(1)} MB) — در حال یافتن تایم‌های طلایی با جیمینای...`
-      );
-      const ext = audioBlob.type.includes('mp4') ? 'm4a' : audioBlob.type.includes('ogg') ? 'ogg' : 'mp3';
-      const form = new FormData();
-      form.append(
-        'audio',
-        new File([audioBlob], `light_${ytId || 'episode'}.${ext}`, { type: audioBlob.type || 'audio/mpeg' })
-      );
-      form.append('youtubeUrl', targetUrl);
-      if (ytId) form.append('episodeId', ytId);
-      form.append('episodeTitle', selectedEpisode?.title || 'اپیزود یوتیوب');
-      form.append('tuning', JSON.stringify(tuning));
-
-      const resp = await uploadFormDataWithProgress<{
-        episodeId?: string;
-        episodeTitle?: string;
-        candidates?: ClipCandidate[];
-        error?: string;
-      }>({
-        url: '/api/analyze/moments-audio',
-        formData: form,
-      });
-
-      if (!resp.ok || !Array.isArray(resp.data?.candidates) || resp.data.candidates.length === 0) {
-        throw new Error(resp.data?.error || 'تحلیل صوت سبک برای یافتن لحظات وایرال ناموفق بود.');
+      try {
+        const capData = await fetchTermuxCaptionsFromUrlDirect({
+          baseUrl: bridgeBase,
+          pairingCode: mobileBridge.pairingCode,
+          youtubeUrl: targetUrl,
+          timeoutMs: 35000,
+        });
+        setLiveProgress({
+          active: true,
+          title: 'شکار فوق‌سریع از زیرنویس',
+          stage: `زیرنویس (${capData.lang || 'auto'}) دریافت شد — در حال تحلیل با شورای ۵ ایجنت...`,
+          percent: 72,
+          bytesText: `${Math.max(1, Math.round(capData.text.length / 1024))} KB متن`,
+          elapsedSec: elapsed(),
+          tone: 'emerald',
+        });
+        const capResp = await fetch('/api/analyze/moments-captions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            youtubeUrl: targetUrl,
+            episodeId: ytId || undefined,
+            episodeTitle: selectedEpisode?.title || 'اپیزود یوتیوب',
+            transcriptText: capData.text,
+            vttText: capData.vtt,
+            tuning,
+          }),
+        });
+        const capJson = (await capResp.json().catch(() => ({}))) as {
+          episodeId?: string;
+          candidates?: ClipCandidate[];
+          error?: string;
+        };
+        if (capResp.ok && Array.isArray(capJson.candidates) && capJson.candidates.length > 0) {
+          nextList = capJson.candidates;
+          epKey = String(capJson.episodeId || ytId || targetUrl);
+          usedCaptions = true;
+        }
+      } catch {
+        // Silent fallback to 32kbps audio light hunt below
       }
 
-      const nextList = resp.data.candidates;
-      const epKey = String(resp.data.episodeId || ytId || targetUrl);
+      if (!usedCaptions) {
+        setUploadProgress('زیرنویس آماده نبود — در حال دریافت صوت سبک ۳۲kbps از Termux...');
+        setLiveProgress({
+          active: true,
+          title: 'شکار سبک (فقط صوت ۳۲kbps)',
+          stage: 'مرحله ۲/۳: زیرنویس در دسترس نبود؛ در حال استخراج فقط صوت کم‌حجم از Termux...',
+          percent: 45,
+          elapsedSec: elapsed(),
+          tone: 'amber',
+        });
+
+        const audioBlob = await fetchTermuxLightAudioFromUrlDirect({
+          baseUrl: bridgeBase,
+          pairingCode: mobileBridge.pairingCode,
+          youtubeUrl: targetUrl,
+          timeoutMs: 150000,
+        });
+
+        const audioMb = (audioBlob.size / (1024 * 1024)).toFixed(1);
+        setUploadProgress(
+          `صوت سبک دریافت شد (${audioMb} MB) — در حال آپلود و تحلیل لحظات طلایی...`
+        );
+        setLiveProgress({
+          active: true,
+          title: 'تحلیل صوت سبک با جیمینای',
+          stage: `صوت دریافت شد (${audioMb} MB) — در حال ارسال به سرور برای آنالیز...`,
+          percent: 62,
+          bytesText: `${audioMb} MB`,
+          elapsedSec: elapsed(),
+          tone: 'amber',
+        });
+
+        const ext = audioBlob.type.includes('mp4') ? 'm4a' : audioBlob.type.includes('ogg') ? 'ogg' : 'mp3';
+        const form = new FormData();
+        form.append(
+          'audio',
+          new File([audioBlob], `light_${ytId || 'episode'}.${ext}`, { type: audioBlob.type || 'audio/mpeg' })
+        );
+        form.append('youtubeUrl', targetUrl);
+        if (ytId) form.append('episodeId', ytId);
+        form.append('episodeTitle', selectedEpisode?.title || 'اپیزود یوتیوب');
+        form.append('tuning', JSON.stringify(tuning));
+
+        const resp = await uploadFormDataWithProgress<{
+          episodeId?: string;
+          episodeTitle?: string;
+          candidates?: ClipCandidate[];
+          error?: string;
+        }>({
+          url: '/api/analyze/moments-audio',
+          formData: form,
+          onProgress: (snap) => {
+            const pct = typeof snap.percent === 'number' ? Math.round(62 + snap.percent * 0.28) : 78;
+            setLiveProgress({
+              active: true,
+              title: 'ارسال صوت و شکار لحظات وایرال',
+              stage: 'مرحله ۳/۳: آپلود صوت سبک و دریافت تایم‌کدهای طلایی...',
+              percent: Math.min(95, pct),
+              speedText:
+                snap.speedBps > 0
+                  ? `${(snap.speedBps / (1024 * 1024)).toFixed(2)} MB/s`
+                  : undefined,
+              etaText:
+                typeof snap.etaSec === 'number' && snap.etaSec > 0
+                  ? `${Math.ceil(snap.etaSec)}s`
+                  : undefined,
+              bytesText: `${(snap.receivedBytes / (1024 * 1024)).toFixed(1)} / ${audioMb} MB`,
+              elapsedSec: elapsed(),
+              tone: 'amber',
+            });
+          },
+        });
+
+        if (!resp.ok || !Array.isArray(resp.data?.candidates) || resp.data.candidates.length === 0) {
+          throw new Error(resp.data?.error || 'تحلیل صوت سبک برای یافتن لحظات وایرال ناموفق بود.');
+        }
+
+        nextList = resp.data.candidates;
+        epKey = String(resp.data.episodeId || ytId || targetUrl);
+      }
+
       setCandidatesByEpisode((prev) => ({ ...prev, [epKey]: nextList }));
       setCandidates(nextList);
       setActiveClipId(nextList[0].id);
       setYoutubeUrlInput(targetUrl);
       setUploadProgress(null);
+      setLiveProgress({
+        active: true,
+        title: usedCaptions ? 'شکار از زیرنویس تکمیل شد' : 'شکار صوتی تکمیل شد',
+        stage: `${nextList.length} لحظه وایرال طلایی (۳۵ تا ۵۲ ثانیه) آماده شد.`,
+        percent: 100,
+        elapsedSec: elapsed(),
+        tone: 'emerald',
+      });
+      setTimeout(() => setLiveProgress((p) => (p?.percent === 100 ? null : p)), 2800);
       opLog.succeed(
-        `${nextList.length} لحظه وایرال بدون دانلود کل ویدیو شکار شد! حالا می‌توانید فقط همین تیکه‌ها را در حافظه گوشی ذخیره کنید.`
+        `${nextList.length} لحظه وایرال (${usedCaptions ? 'از زیرنویس صفر دانلود' : 'از صوت سبک'}) شکار شد!`
       );
       void refreshStudioLogs();
       return nextList;
     } catch (err: unknown) {
       setUploadProgress(null);
+      setLiveProgress(null);
       const msg = err instanceof Error ? err.message : 'شکار سبک ناموفق بود.';
       setAnalyzeError(msg);
       opLog.fail(msg);
@@ -1729,16 +1988,25 @@ export const App: React.FC = () => {
   const handleSaveShortToPhone = async (cand: ClipCandidate, index = 1) => {
     setSavingClipId(cand.id);
     setAnalyzeError(null);
+    const startedAt = Date.now();
     const fileName = buildClipFilenameFromCandidate(
       cand.hookHeadline,
       cand.startSec,
       cand.endSec,
       index
     );
+    setLiveProgress({
+      active: true,
+      title: `ذخیره تیکه شورتس #${index} روی گوشی`,
+      stage: `در حال آماده‌سازی برش دقیق (${Math.floor(cand.startSec)}s تا ${Math.ceil(cand.endSec)}s)...`,
+      percent: 20,
+      elapsedSec: 0,
+      tone: 'sky',
+    });
     try {
       const probe = await probeTermuxWithAutoFallback({
         tunnelUrl: mobileBridge.tunnelUrl,
-        localTimeoutMs: 1200,
+        localTimeoutMs: 1100,
         tunnelTimeoutMs: 2500,
       });
       const bridgeBase =
@@ -1748,13 +2016,23 @@ export const App: React.FC = () => {
             ? probe.browserTunnel.baseUrl
             : null;
       if (!bridgeBase || !mobileBridge.pairingCode) {
-        throw new Error('پل Termux در دسترس نیست. لطفاً اسکریپت جدید Termux را اجرا کنید.');
+        throw new Error('پل Termux در دسترس نیست. لطفاً اسکریپت جدید Termux را اجرا کنید (NO_TUNNEL=1 bash ~/soheil.sh).');
       }
       const targetUrl = (youtubeUrlInput || selectedEpisode?.url || '').trim();
       const useLocalPath = selectedTermuxFile?.path || (mediaSource?.isTermuxRemote ? mediaSource.termuxFilePath : undefined);
       if (!useLocalPath && !targetUrl) {
         throw new Error('نه فایل محلی Termux و نه لینک یوتیوب برای برش در دسترس است.');
       }
+      setLiveProgress({
+        active: true,
+        title: `در حال ذخیره «${cand.hookHeadline.slice(0, 26)}»`,
+        stage: useLocalPath
+          ? 'برش دقیق از فایل محلی در Termux...'
+          : 'دانلود فقط همین تیکه از یوتیوب (--download-sections)...',
+        percent: 55,
+        elapsedSec: (Date.now() - startedAt) / 1000,
+        tone: 'amber',
+      });
       const result = await saveClipSectionToPhoneViaTermuxDirect({
         baseUrl: bridgeBase,
         pairingCode: mobileBridge.pairingCode,
@@ -1768,6 +2046,16 @@ export const App: React.FC = () => {
         ...prev,
         [cand.id]: `ذخیره شد در ${result.storageDir}/${result.fileName}${result.sizeMb ? ` (${result.sizeMb} MB)` : ''}`,
       }));
+      setLiveProgress({
+        active: true,
+        title: 'تیکه شورتس در حافظه گوشی ذخیره شد',
+        stage: `${result.fileName}${result.sizeMb ? ` (${result.sizeMb} MB)` : ''}`,
+        percent: 100,
+        bytesText: result.sizeMb ? `${result.sizeMb} MB` : undefined,
+        elapsedSec: (Date.now() - startedAt) / 1000,
+        tone: 'emerald',
+      });
+      setTimeout(() => setLiveProgress((p) => (p?.percent === 100 ? null : p)), 2600);
       pushClientLog({
         source: 'termux',
         level: 'success',
@@ -1777,6 +2065,7 @@ export const App: React.FC = () => {
       });
       void refreshStudioLogs();
     } catch (err: unknown) {
+      setLiveProgress(null);
       const msg = err instanceof Error ? err.message : 'ذخیره این شورت در حافظه گوشی ناموفق بود.';
       setAnalyzeError(msg);
       pushClientLog({
@@ -2296,6 +2585,9 @@ export const App: React.FC = () => {
 
   const handleChangeTuning = (patch: Partial<PromptTuningConfig>) => {
     setTuning((prev) => ({ ...prev, ...patch }));
+    if (typeof patch.targetClipCount === 'number' && patch.targetClipCount > 0) {
+      setAutopilotClipCount(patch.targetClipCount);
+    }
   };
 
   const handleUpdateActiveCandidate = (patch: Partial<ClipCandidate>) => {
@@ -2403,6 +2695,7 @@ export const App: React.FC = () => {
           visualCues: activeCandidate.visualCues,
           ctaOverlays: activeCandidate.ctaOverlays,
           sfxCues: activeCandidate.sfxCues,
+          profanityIntervals: activeCandidate.profanityIntervals,
         }),
       });
       const data = await res.json();
@@ -2515,19 +2808,34 @@ export const App: React.FC = () => {
                 cand.flashForwardQuote,
                 tl.flashForwardDurationSec
               );
-        const fallbackCues =
+        const baseVisualCues =
           cand.visualCues && cand.visualCues.length > 0
-            ? {
-                visualCues: cand.visualCues,
-                ctaOverlays: cand.ctaOverlays || [],
-                sfxCues: cand.sfxCues || [],
-              }
+            ? cand.visualCues
             : deriveDefaultEditorCues({
                 transcript: cand.transcriptPreview,
                 hookHeadline: cand.hookHeadline,
                 category: cand.category,
                 durationSec: tl.totalOutputSec,
                 callouts: cand.callouts,
+              }).visualCues;
+        const baseSfxCues =
+          cand.sfxCues && cand.sfxCues.length > 0
+            ? cand.sfxCues
+            : deriveDefaultEditorCues({
+                transcript: cand.transcriptPreview,
+                hookHeadline: cand.hookHeadline,
+                category: cand.category,
+                durationSec: tl.totalOutputSec,
+                callouts: cand.callouts,
+              }).sfxCues;
+        const proCtaOverlays =
+          cand.ctaOverlays && cand.ctaOverlays.length >= 4
+            ? cand.ctaOverlays
+            : buildProCtaStickerSchedule({
+                durationSec: tl.totalOutputSec,
+                callouts: cand.callouts,
+                visualCues: baseVisualCues,
+                pinnedQuestion: cand.youtubeSeo?.pinnedComment,
               });
         return {
           clipId: cand.id,
@@ -2543,9 +2851,10 @@ export const App: React.FC = () => {
           hookHeadline: cand.hookHeadline,
           subtitles: subs,
           callouts: cand.callouts,
-          visualCues: fallbackCues.visualCues,
-          ctaOverlays: fallbackCues.ctaOverlays,
-          sfxCues: fallbackCues.sfxCues,
+          visualCues: baseVisualCues,
+          ctaOverlays: proCtaOverlays,
+          sfxCues: baseSfxCues,
+          profanityIntervals: cand.profanityIntervals,
         };
       });
 
@@ -3493,17 +3802,519 @@ export const App: React.FC = () => {
     });
   };
 
+  const ensureCopyrightShieldConfig = (): {
+    nextConfig: TransformativeEditConfig;
+    nextSettings: EditorSettings;
+  } => {
+    const nextConfig: TransformativeEditConfig = {
+      ...DEFAULT_TRANSFORMATIVE_CONFIG,
+      ...transformConfig,
+      enabled: true,
+      autoColorGrade: true,
+      dynamicFraming: true,
+      subtleFilmTexture: true,
+      audioMasterBoost: true,
+      audioMicroShift: true,
+      antiRepeatMotion: true,
+      pacingTrimTight: true,
+      forceHookAndCallouts: true,
+      sourceAttributionBadge: true,
+      sourceAttributionLabel:
+        transformConfig.sourceAttributionLabel?.trim() ||
+        activeChannel?.handle?.trim() ||
+        '@soheileghtesadi',
+    };
+    const nextSettings: EditorSettings = {
+      ...applyTransformativeConfigToSettings(settings, nextConfig),
+      flashForwardHook: settings.flashForwardHook ?? true,
+      jumpCutSilence: true,
+      dynamicPunchZoom: true,
+      normalizeLufs: true,
+      enableSfx: true,
+      showCallouts: true,
+      showVisualCues: true,
+      showCtaOverlays: true,
+      hookVfxPreset: settings.hookVfxPreset || 'zoom_burst',
+      hookIntensity: settings.hookIntensity ?? 1.25,
+    };
+    setTransformConfig(nextConfig);
+    setSettings(nextSettings);
+    return { nextConfig, nextSettings };
+  };
+
+  const handleSliceCandidatesViaTermux = async (
+    clipsToSlice: ClipCandidate[],
+    epKey: string,
+    youtubeUrl: string,
+    runController: AbortController
+  ): Promise<{
+    rebasedClips: ClipCandidate[];
+    sourcesMap: Record<string, MediaSourceInfo>;
+    firstError: string | null;
+    cancelled: boolean;
+    partialSuccess: boolean;
+  }> => {
+    const downloadedSourcesMap: Record<string, MediaSourceInfo> = {
+      ...recordedSourcesByClipId,
+    };
+
+    let activeCheckpoint: AutopilotCheckpoint<MediaSourceInfo> = {
+      episodeId: epKey,
+      episodeTitle:
+        selectedEpisode?.title || clipsToSlice[0]?.episodeTitle || 'اپیزود یوتیوب',
+      youtubeUrl,
+      mode: 'termux',
+      rankedClips: clipsToSlice as unknown as AutopilotCheckpointClipSnapshot[],
+      downloadedSourcesByClipId: { ...downloadedSourcesMap },
+      updatedAt: new Date().toISOString(),
+    };
+    saveAutopilotCheckpoint(activeCheckpoint);
+    setAutopilotCheckpoint(activeCheckpoint);
+
+    const dlQueueTasks = clipsToSlice.map((clip, i) => ({
+      id: `slice-${clip.id}`,
+      label: `«${clip.hookHeadline.slice(0, 28)}» (${i + 1}/${clipsToSlice.length})`,
+      stage: 'برش کوتاه',
+      clip,
+    }));
+
+    setAutopilotStatus(
+      `مرحله ۲ از ۳: دریافت برش کوتاه (بدون دانلود کل اپیزود) برای ${clipsToSlice.length} شورت از Termux...`
+    );
+
+    const dlResult = await runSequentialQueue(
+      dlQueueTasks,
+      async (task, ctx) => {
+        setAutopilotStatus(
+          `مرحله ۲ از ۳: برش ${task.label} — فقط همان ۳۵ تا ۵۵ ثانیه دانلود می‌شود.`
+        );
+        const tmxSource = await handleFetchTermuxClip(task.clip, {
+          suppressFallbackModal: true,
+          signal: ctx.signal,
+          termuxFile: null,
+          onProgress: (snap) => {
+            if (snap?.percent != null) {
+              ctx.updateProgress(
+                snap.phase === 'uploading'
+                  ? Math.min(99, 70 + Math.round(snap.percent * 0.29))
+                  : Math.round(snap.percent * 0.7),
+                snap.label
+              );
+            } else if (snap) {
+              ctx.updateProgress(undefined, snap.label);
+            }
+          },
+        });
+        if (!tmxSource) {
+          throw new Error(
+            latestAnalyzeErrorRef.current || 'دریافت این برش کوتاه از Termux ناموفق بود.'
+          );
+        }
+        downloadedSourcesMap[task.clip.id] = tmxSource;
+        activeCheckpoint = {
+          ...activeCheckpoint,
+          downloadedSourcesByClipId: { ...downloadedSourcesMap },
+          updatedAt: new Date().toISOString(),
+        };
+        saveAutopilotCheckpoint(activeCheckpoint);
+        setAutopilotCheckpoint(activeCheckpoint);
+        return { clip: task.clip, source: tmxSource };
+      },
+      {
+        signal: runController.signal,
+        retries: 1,
+        retryDelayMs: 1200,
+        backoffFactor: 1.8,
+        timeoutMs: 150000,
+        circuitBreakerThreshold: 2,
+        smartRetryOnlyTransient: true,
+        onItemSettled: ({ task, ok, error }) => {
+          const prevFailed = new Set(activeCheckpoint.failedClipIds || []);
+          const prevErrors = { ...(activeCheckpoint.lastErrorByClipId || {}) };
+          if (ok) {
+            prevFailed.delete(task.clip.id);
+            delete prevErrors[task.clip.id];
+          } else {
+            prevFailed.add(task.clip.id);
+            if (error) prevErrors[task.clip.id] = error;
+          }
+          activeCheckpoint = {
+            ...activeCheckpoint,
+            failedClipIds: Array.from(prevFailed),
+            lastErrorByClipId: prevErrors,
+            updatedAt: new Date().toISOString(),
+          };
+          saveAutopilotCheckpoint(activeCheckpoint);
+          setAutopilotCheckpoint(activeCheckpoint);
+        },
+        onStateChange: (items) => {
+          setAutopilotQueueItems([
+            {
+              id: 'phase-hunt',
+              label: `${clipsToSlice.length} لحظه وایرال توسط شورای ۵ ایجنت انتخاب شد`,
+              stage: 'مرحله ۱',
+              status: 'done',
+              progressPct: 100,
+            },
+            ...items,
+          ]);
+        },
+      }
+    );
+
+    const rebasedClips: ClipCandidate[] = [];
+    for (const r of dlResult.results) {
+      if (r.ok && r.value) {
+        const rebased = rebaseCandidateToRecordedClip(r.value.clip, r.value.source.durationSec);
+        const dur = Math.max(10, rebased.endSec - rebased.startSec);
+        const ctaOverlays =
+          rebased.ctaOverlays && rebased.ctaOverlays.length >= 6
+            ? rebased.ctaOverlays
+            : buildProCtaStickerSchedule({
+                durationSec: dur,
+                callouts: rebased.callouts,
+                visualCues: rebased.visualCues,
+                pinnedQuestion: rebased.youtubeSeo?.pinnedComment,
+              });
+        rebasedClips.push({ ...rebased, ctaOverlays });
+      }
+    }
+
+    if (rebasedClips.length > 0) {
+      const mergedMap: Record<string, MediaSourceInfo> = { ...recordedSourcesByClipId };
+      for (const c of rebasedClips) {
+        if (downloadedSourcesMap[c.id]) {
+          mergedMap[c.id] = downloadedSourcesMap[c.id];
+        }
+      }
+      setRecordedSourcesByClipId(mergedMap);
+      const firstSource = downloadedSourcesMap[rebasedClips[0].id];
+      if (firstSource) {
+        setMediaSource(firstSource);
+      }
+      setCandidates(rebasedClips);
+      setCandidatesByEpisode((prev) => ({ ...prev, [epKey]: rebasedClips }));
+      setActiveClipId(rebasedClips[0].id);
+    }
+
+    const firstError = dlResult.results.find((r) => !r.ok)?.error || null;
+    return {
+      rebasedClips,
+      sourcesMap: downloadedSourcesMap,
+      firstError,
+      cancelled: Boolean(dlResult.cancelled),
+      partialSuccess: Boolean(dlResult.partialSuccess),
+    };
+  };
+
+  const handleSliceExistingCandidates = async () => {
+    const targetUrl = (youtubeUrlInput || selectedEpisode?.url || '').trim();
+    if (!targetUrl || candidates.length === 0) {
+      setAnalyzeError('ابتدا اپیزود و شورت‌های پیشنهادی را انتخاب کنید.');
+      return;
+    }
+    autopilotAbortRef.current?.abort();
+    const runController = new AbortController();
+    autopilotAbortRef.current = runController;
+    setAutopilotRunning(true);
+    setAnalyzeError(null);
+    latestAnalyzeErrorRef.current = null;
+    setAutopilotTransfer(null);
+
+    try {
+      const preflight = await runTermuxPreflightCheck({
+        pairingCode: mobileBridge.pairingCode,
+        tunnelUrl: mobileBridge.tunnelUrl,
+        requireCookies: false,
+      });
+      if (!preflight.ok) {
+        setAnalyzeError(preflight.errorFa || 'پل Termux روی گوشی متصل نیست.');
+        setAutopilotStatus(`توقف پیش‌بررسی: ${preflight.errorFa || 'اتصال برقرار نیست'}`);
+        return;
+      }
+      ensureCopyrightShieldConfig();
+      const epKey = extractClientYouTubeId(targetUrl) || targetUrl;
+      const sliced = await handleSliceCandidatesViaTermux(
+        candidates,
+        epKey,
+        targetUrl,
+        runController
+      );
+      if (sliced.cancelled) {
+        setAutopilotStatus('برش ویدیوها متوقف شد (قابل ادامه از همین‌جا).');
+        return;
+      }
+      if (sliced.rebasedClips.length === 0) {
+        throw new Error(sliced.firstError || 'هیچ برش ویدیویی از Termux دریافت نشد.');
+      }
+      setAutopilotStatus(
+        `${sliced.rebasedClips.length} برش ویدیویی آماده پخش و رندر شد.`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'دریافت برش‌های ویدیویی ناموفق بود.';
+      setAnalyzeError(msg);
+      setAutopilotStatus(`توقف با خطا: ${msg}`);
+    } finally {
+      setAutopilotRunning(false);
+      setAutopilotTransfer(null);
+      if (autopilotAbortRef.current === runController) {
+        autopilotAbortRef.current = null;
+      }
+      void refreshStudioLogs();
+    }
+  };
+
+  const handleUnifiedZenAutopilot = async (overrideUrl?: string) => {
+    const targetUrl = (overrideUrl || selectedEpisode?.url || youtubeUrlInput || '').trim();
+    const { nextSettings } = ensureCopyrightShieldConfig();
+    const effectiveCount = Math.max(3, Math.min(6, Number(tuning.targetClipCount ?? autopilotClipCount ?? 5)));
+    setAutopilotClipCount(effectiveCount);
+
+    // Local uploaded MP4 fallback (if no YouTube URL selected)
+    if (!targetUrl && mediaSource) {
+      await handleRunAutopilot('local', {
+        settingsOverride: nextSettings,
+        clipCount: effectiveCount,
+      });
+      return;
+    }
+
+    if (!targetUrl) {
+      setAnalyzeError('ابتدا یک اپیزود یوتیوب انتخاب کنید.');
+      return;
+    }
+
+    autopilotAbortRef.current?.abort();
+    const runController = new AbortController();
+    autopilotAbortRef.current = runController;
+
+    setAutopilotRunning(true);
+    setAnalyzeError(null);
+    latestAnalyzeErrorRef.current = null;
+    setAutopilotTransfer(null);
+    setAutopilotQueueItems([
+      {
+        id: 'phase-preflight',
+        label: 'بررسی سریع اتصال Termux و کد جفت‌سازی',
+        stage: 'پیش‌بررسی',
+        status: 'running',
+        progressPct: 15,
+      },
+      {
+        id: 'phase-hunt',
+        label: 'شکار صفر-دانلود با زیرنویس/صوت سبک + شورای ۵ ایجنت',
+        stage: 'مرحله ۱',
+        status: 'pending',
+        progressPct: 0,
+      },
+      {
+        id: 'phase-slice',
+        label: `برش کوتاه ${effectiveCount} شورتس از Termux (بدون دانلود کل اپیزود)`,
+        stage: 'مرحله ۲',
+        status: 'pending',
+        progressPct: 0,
+      },
+      {
+        id: 'phase-prep',
+        label: 'کادربندی هوشمند، زیرنویس متحرک و ۶ استیکر',
+        stage: 'مرحله ۳',
+        status: 'pending',
+        progressPct: 0,
+      },
+    ]);
+    setAutopilotStatus('پیش‌بررسی سریع پل Termux روی گوشی...');
+
+    const unifiedLog = beginClientLog({
+      source: 'termux',
+      stage: 'مسیر واحد اتوپایلت',
+      title: 'شروع مسیر واحد صفر-دانلود اتوپایلت',
+      detail: `${targetUrl} (${effectiveCount} شورت · سپر کپی‌رایت فعال)`,
+      episodeId: extractClientYouTubeId(targetUrl) || undefined,
+    });
+
+    try {
+      // 0. Fast Pre-flight check (<2s)
+      const preflight = await runTermuxPreflightCheck({
+        pairingCode: mobileBridge.pairingCode,
+        tunnelUrl: mobileBridge.tunnelUrl,
+        requireCookies: false,
+      });
+      if (!preflight.ok) {
+        const msg = preflight.errorFa || 'پل Termux روی گوشی آماده نیست. دستور NO_TUNNEL=1 bash ~/soheil.sh را اجرا کنید.';
+        setAnalyzeError(msg);
+        setAutopilotStatus(`توقف پیش‌بررسی: ${msg}`);
+        unifiedLog.fail(msg);
+        return;
+      }
+      setMobileBridgeOnline(true);
+      if (preflight.warnings.length > 0) {
+        const warnMsg = preflight.warnings.join(' | ');
+        pushClientLog({
+          level: 'warning',
+          source: 'termux',
+          stage: 'پیش‌بررسی Termux',
+          title: 'هشدار پیش‌بررسی پل گوشی',
+          detail: warnMsg,
+        });
+      }
+
+      if (runController.signal.aborted) return;
+
+      // 1. Zero-download hunt (/captions -> /light-hunt-audio + 5-agent council)
+      setAutopilotStatus('مرحله ۱ از ۳: شکار لحظات وایرال بدون دانلود کل ویدیو (شورای ۵ ایجنت)...');
+      setAutopilotQueueItems([
+        {
+          id: 'phase-preflight',
+          label: `Termux متصل (v${preflight.version ?? '?'}) · سپر کپی‌رایت فعال`,
+          stage: 'پیش‌بررسی',
+          status: 'done',
+          progressPct: 100,
+        },
+        {
+          id: 'phase-hunt',
+          label: 'شکار صفر-دانلود با زیرنویس/صوت سبک + شورای ۵ ایجنت',
+          stage: 'مرحله ۱',
+          status: 'running',
+          progressPct: 40,
+        },
+      ]);
+
+      const hunted = await handleLightHuntYoutube(targetUrl);
+      if (runController.signal.aborted) return;
+      if (hunted.length === 0) {
+        throw new Error(
+          latestAnalyzeErrorRef.current || 'لحظه وایرالی از این اپیزود شکار نشد.'
+        );
+      }
+
+      const selectedClips = [...hunted]
+        .sort((a, b) => {
+          const aCons = a.agentDeliberation?.overallVerdict === 'CONSENSUS_PASS' ? 1 : 0;
+          const bCons = b.agentDeliberation?.overallVerdict === 'CONSENSUS_PASS' ? 1 : 0;
+          if (aCons !== bCons) return bCons - aCons;
+          return b.scores.viralPotential - a.scores.viralPotential;
+        })
+        .slice(0, effectiveCount);
+
+      // 2. Zero-full-download section slicing via Termux FIFO queue
+      const epKey = extractClientYouTubeId(targetUrl) || targetUrl;
+      const sliced = await handleSliceCandidatesViaTermux(
+        selectedClips,
+        epKey,
+        targetUrl,
+        runController
+      );
+
+      if (sliced.cancelled) {
+        setAutopilotStatus('صف برش کوتاه توسط کاربر متوقف شد (قابل ادامه از همین‌جا).');
+        unifiedLog.warn('صف برش کوتاه متوقف شد.');
+        return;
+      }
+
+      if (sliced.rebasedClips.length === 0) {
+        throw new Error(
+          sliced.firstError || 'هیچ برش ویدیویی از Termux دریافت نشد.'
+        );
+      }
+
+      // 3. Best-effort non-blocking auto-prep on primary clip (auto-frame + kinetic subtitles)
+      const primaryClip = sliced.rebasedClips[0];
+      const primarySource = sliced.sourcesMap[primaryClip.id];
+      if (primarySource && !runController.signal.aborted) {
+        setAutopilotStatus('مرحله ۳ از ۳: تنظیم خودکار کادربندی ۹:۱۶، زیرنویس متحرک و ۶ استیکر...');
+        try {
+          const afResp = await fetch('/api/source/auto-frame', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: runController.signal,
+            body: JSON.stringify({
+              sourceId: primarySource.sourceId,
+              startSec: primaryClip.startSec,
+              endSec: primaryClip.endSec,
+            }),
+          });
+          if (afResp.ok) {
+            const afJson = (await afResp.json()) as { focusX?: number };
+            if (typeof afJson.focusX === 'number') {
+              const focusX = Math.max(0.15, Math.min(0.85, afJson.focusX));
+              setSettings((prev) => ({ ...prev, subjectFocusX: focusX }));
+            }
+          }
+        } catch {
+          // Non-blocking auto-frame fallback
+        }
+
+        try {
+          const subResp = await fetch('/api/subtitles/extract', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: runController.signal,
+            body: JSON.stringify({
+              sourceId: primarySource.sourceId,
+              startSec: primaryClip.startSec,
+              endSec: primaryClip.endSec,
+              flashForwardStartSec: primaryClip.flashForwardStartSec,
+              flashForwardEndSec: primaryClip.flashForwardEndSec,
+              flashForwardHook: nextSettings.flashForwardHook,
+              jumpCutSilence: nextSettings.jumpCutSilence,
+              contextHint: primaryClip.transcriptPreview,
+              flashForwardQuote: primaryClip.flashForwardQuote,
+            }),
+          });
+          if (subResp.ok) {
+            const subJson = (await subResp.json()) as { subtitles?: SubtitleSegment[] };
+            if (Array.isArray(subJson.subtitles) && subJson.subtitles.length > 0) {
+              const cleaned = stripPersianFillerWords(subJson.subtitles).segments;
+              setSubtitles(cleaned);
+              setCandidates((prev) =>
+                prev.map((c) =>
+                  c.id === primaryClip.id ? { ...c, subtitles: cleaned } : c
+                )
+              );
+            }
+          }
+        } catch {
+          // Non-blocking subtitle extraction fallback
+        }
+      }
+
+      setAutopilotStatus(
+        `${sliced.rebasedClips.length} شورت برش‌خورده با سپر کپی‌رایت، ۶ استیکر و زیرنویس آماده بازبینی و رندر است!`
+      );
+      unifiedLog.succeed(
+        `مسیر واحد کامل شد: ${sliced.rebasedClips.length} برش آماده در مرحله ۲.`
+      );
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        setAutopilotStatus('مسیر اتوپایلت متوقف شد.');
+        unifiedLog.warn('مسیر اتوپایلت لغو شد.');
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'اجرای مسیر واحد اتوپایلت ناموفق بود.';
+      setAnalyzeError(msg);
+      setAutopilotStatus(`توقف با خطا: ${msg}`);
+      unifiedLog.fail(msg);
+    } finally {
+      setAutopilotRunning(false);
+      setAutopilotTransfer(null);
+      if (autopilotAbortRef.current === runController) {
+        autopilotAbortRef.current = null;
+      }
+      void refreshStudioLogs();
+    }
+  };
+
   const handleRunAutopilot = async (
     mode: 'youtube' | 'local',
     overrideOpts?: {
       termuxFile?: TermuxStorageFile;
       initialCandidates?: ClipCandidate[];
       settingsOverride?: EditorSettings;
-      clipCount?: 1 | 3 | 5;
+      clipCount?: number;
     }
   ) => {
     const effectiveClipCount = overrideOpts?.clipCount ?? autopilotClipCount ?? 3;
-    let activeTermuxFile: TermuxStorageFile | null =
+    const activeTermuxFile: TermuxStorageFile | null =
       overrideOpts?.termuxFile ?? (mode === 'youtube' ? selectedTermuxFile : null) ?? null;
     autopilotAbortRef.current?.abort();
     const runController = new AbortController();
@@ -3546,76 +4357,9 @@ export const App: React.FC = () => {
     });
 
     try {
-      // If YouTube mode and no Termux MP4 is selected yet, download/locate 720p MP4 in Termux first!
-      const targetYtUrl = youtubeUrlInput.trim() || selectedEpisode?.url || '';
-      if (mode === 'youtube' && !activeTermuxFile && targetYtUrl) {
-        let termuxReachable = mobileBridgeOnline;
-        if (!termuxReachable && mobileBridge.termuxEnabled) {
-          const quickProbe = await probeLocalTermuxDirect(900);
-          if (quickProbe.reachable) {
-            termuxReachable = true;
-            setMobileBridgeOnline(true);
-          }
-        }
-        if (termuxReachable && mobileBridge.termuxEnabled) {
-          setAutopilotQueueItems([
-            {
-              id: 'phase-download',
-              label: `دانلود ۷۲۰p اپیزود در Termux`,
-              stage: 'مرحله ۰',
-              status: 'running',
-              progressPct: 2,
-              detail: 'در حال بررسی یا دانلود مستقیم در ~/outputs...',
-            },
-            {
-              id: 'phase-analyze',
-              label: 'تحلیل تصویر و صدا توسط شورای ۵ ایجنت',
-              stage: 'مرحله ۱',
-              status: 'pending',
-              progressPct: 0,
-            },
-          ]);
-          const downloaded = await startTermuxEpisodeDownload(targetYtUrl, {
-            abortSignal: runController.signal,
-            onProgress: (dlJob) => {
-              const metaBits = [
-                dlJob.totalSizeText,
-                dlJob.speedText,
-                dlJob.etaText ? `ETA ${dlJob.etaText}` : undefined,
-              ]
-                .filter(Boolean)
-                .join(' · ');
-              setAutopilotStatus(
-                `مرحله ۰: ${dlJob.stageLabel}${metaBits ? ` (${metaBits})` : ''}`
-              );
-              setAutopilotQueueItems([
-                {
-                  id: 'phase-download',
-                  label: dlJob.fileName
-                    ? `دانلود ${dlJob.fileName.slice(0, 36)}`
-                    : 'دانلود ۷۲۰p اپیزود در Termux',
-                  stage: 'مرحله ۰',
-                  status: dlJob.status === 'completed' ? 'done' : 'running',
-                  progressPct: Math.max(2, Math.round(dlJob.percent)),
-                  detail: metaBits || dlJob.stageLabel,
-                },
-                {
-                  id: 'phase-analyze',
-                  label: 'تحلیل تصویر و صدا توسط شورای ۵ ایجنت',
-                  stage: 'مرحله ۱',
-                  status: dlJob.status === 'completed' ? 'running' : 'pending',
-                  progressPct: dlJob.status === 'completed' ? 10 : 0,
-                },
-              ]);
-            },
-          });
-          if (downloaded) {
-            activeTermuxFile = downloaded;
-            setAutopilotStatus('دانلود اپیزود کامل شد! انتقال خودکار به مرحله تحلیل ویدیو...');
-          }
-        }
-      }
-
+      // Unified zero-full-download policy: never silently download an entire 720p episode.
+      // When in YouTube mode without an explicitly picked local Termux file, hunt via /captions -> /light-hunt-audio
+      // and slice only the selected 35-55s MP4 clips from Termux.
       if (runController.signal.aborted) {
         autoLog.warn('صف اتوپایلت توسط کاربر لغو شد.');
         setAutopilotStatus('صف اتوپایلت متوقف شد.');
@@ -3818,7 +4562,29 @@ export const App: React.FC = () => {
               signal: runController.signal,
               retries: 1,
               retryDelayMs: 1200,
+              backoffFactor: 1.8,
               timeoutMs: 150000,
+              circuitBreakerThreshold: 2,
+              smartRetryOnlyTransient: true,
+              onItemSettled: ({ task, ok, error }) => {
+                const prevFailed = new Set(activeCheckpoint.failedClipIds || []);
+                const prevErrors = { ...(activeCheckpoint.lastErrorByClipId || {}) };
+                if (ok) {
+                  prevFailed.delete(task.clip.id);
+                  delete prevErrors[task.clip.id];
+                } else {
+                  prevFailed.add(task.clip.id);
+                  if (error) prevErrors[task.clip.id] = error;
+                }
+                activeCheckpoint = {
+                  ...activeCheckpoint,
+                  failedClipIds: Array.from(prevFailed),
+                  lastErrorByClipId: prevErrors,
+                  updatedAt: new Date().toISOString(),
+                };
+                saveAutopilotCheckpoint(activeCheckpoint);
+                setAutopilotCheckpoint(activeCheckpoint);
+              },
               onStateChange: (items) => {
                 setAutopilotQueueItems([
                   {
@@ -4051,7 +4817,29 @@ export const App: React.FC = () => {
             signal: runController.signal,
             retries: 1,
             retryDelayMs: 1200,
+            backoffFactor: 1.8,
             timeoutMs: 150000,
+            circuitBreakerThreshold: 2,
+            smartRetryOnlyTransient: true,
+            onItemSettled: ({ task, ok, error }) => {
+              const prevFailed = new Set(activeCheckpoint.failedClipIds || []);
+              const prevErrors = { ...(activeCheckpoint.lastErrorByClipId || {}) };
+              if (ok) {
+                prevFailed.delete(task.clip.id);
+                delete prevErrors[task.clip.id];
+              } else {
+                prevFailed.add(task.clip.id);
+                if (error) prevErrors[task.clip.id] = error;
+              }
+              activeCheckpoint = {
+                ...activeCheckpoint,
+                failedClipIds: Array.from(prevFailed),
+                lastErrorByClipId: prevErrors,
+                updatedAt: new Date().toISOString(),
+              };
+              saveAutopilotCheckpoint(activeCheckpoint);
+              setAutopilotCheckpoint(activeCheckpoint);
+            },
             onStateChange: (items) => {
               setAutopilotQueueItems([...doneResumeItems, ...items]);
             },
@@ -4415,25 +5203,127 @@ export const App: React.FC = () => {
     activeCandidate?.visualCues?.some((c) => Boolean(c.mediaUrl))
   );
 
+  const handleUpdateCandidateById = (clipId: string, patch: Partial<ClipCandidate>) => {
+    setCandidates((prev) =>
+      prev.map((c) => (c.id === clipId ? { ...c, ...patch } : c))
+    );
+  };
+
   return (
     <div className="min-h-screen bg-[#07090E] text-[#F1F5F9]">
-      <TopBar
-        activeStep={activeStep}
-        onSelectStep={setActiveStep}
-        onTriggerUpload={() => {
-          setActiveStep('hunt');
-          setTimeout(() => fileInputRef.current?.click(), 50);
+      {/* Hidden shared file input available in both Zen and Advanced modes */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/*,.mp4,.mkv,.webm,.mov"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleUploadFile(f);
+          e.target.value = '';
         }}
-        onOpenMobileCapture={() => {
-          void refreshBridgeStatus();
-          setMobileCaptureOpen(true);
-        }}
-        mobileBridgeOnline={mobileBridgeOnline}
-        chatbotOpen={chatbotOpen}
-        onToggleChatbot={() => setChatbotOpen((v) => !v)}
-        onOpenRevenueDrawer={() => setRevenueDrawerOpen(true)}
-        errorLogCount={errorLogCount}
       />
+
+      {uiMode === 'zen' ? (
+        <ZenStudioView
+          episodes={episodes}
+          feedLoading={feedLoading}
+          onRefreshFeed={() => {
+            if (activeChannel && activeChannel.id !== 'soheileghtesadi-official') {
+              setFeedLoading(true);
+              void handleSyncChannel(activeChannel.id)
+                .catch((err) => {
+                  setFeedNotice(err instanceof Error ? err.message : 'همگام‌سازی انجام نشد.');
+                })
+                .finally(() => setFeedLoading(false));
+            } else {
+              void refreshFeed();
+            }
+          }}
+          selectedEpisode={selectedEpisode}
+          onSelectEpisode={handleSelectEpisode}
+          activeChannel={activeChannel}
+          onOpenChannelManager={() => setChannelManagerOpen(true)}
+          tuning={tuning}
+          onChangeTuning={handleChangeTuning}
+          mediaSource={mediaSource}
+          recordedSourcesByClipId={recordedSourcesByClipId}
+          candidates={candidates}
+          activeClipId={activeClipId}
+          onSelectActiveClip={setActiveClipId}
+          onUpdateCandidate={handleUpdateCandidateById}
+          settings={settings}
+          onChangeSettings={handleChangeSettings}
+          subtitles={subtitles}
+          onChangeSubtitles={setSubtitles}
+          mobileBridgeOnline={mobileBridgeOnline}
+          onOpenMobileCapture={() => {
+            void refreshBridgeStatus();
+            setMobileCaptureOpen(true);
+          }}
+          onTriggerUpload={() => fileInputRef.current?.click()}
+          onGenerateSample={() => void handleGenerateSample()}
+          onStartZenAutopilot={() => {
+            void handleUnifiedZenAutopilot(selectedEpisode?.url);
+          }}
+          onSliceCandidatesNow={() => void handleSliceExistingCandidates()}
+          onOpenLogs={() => {
+            setActiveStep('logs');
+            handleSetUiMode('advanced');
+          }}
+          errorLogCount={errorLogCount}
+          transformShieldEnabled={Boolean(transformConfig.enabled)}
+          portfolio={portfolio}
+          onSyncYouTubeStats={async () => {
+            const res = await handleSyncYouTubePortfolioStats();
+            return {
+              syncedCount: res.syncedCount,
+              message:
+                res.notice ||
+                `${res.syncedCount.toLocaleString('fa-IR')} ویدیو از یوتیوب همگام‌سازی شد.`,
+            };
+          }}
+          autoUploadPrivateToYouTube={autoUploadPrivateToYouTube}
+          onToggleAutoUploadPrivateToYouTube={handleToggleAutoUploadPrivate}
+          autoUploadStatusMsg={autoUploadStatusMsg}
+          autopilotRunning={autopilotRunning}
+          autopilotStatus={autopilotStatus}
+          autopilotQueueItems={autopilotQueueItems}
+          autopilotTransfer={autopilotTransfer}
+          onCancelAutopilot={handleCancelAutopilot}
+          analyzeError={analyzeError}
+          analyzing={analyzing}
+          batchJobs={batchJobs}
+          renderJob={renderJob}
+          batchSubmitting={batchSubmitting}
+          onStartBatchRender={(ids) => void handleStartBatchRender(ids)}
+          onUpdateJobPublish={handleUpdateJobPublish}
+          onSwitchToAdvanced={() => handleSetUiMode('advanced')}
+          autopilotCheckpoint={autopilotCheckpoint}
+          onResumeAutopilot={() => void handleResumeAutopilot()}
+          onTestTermuxBridge={() => void handleTestTermuxBridge()}
+          testingTermux={testingTermux}
+        />
+      ) : (
+        <>
+          <TopBar
+            activeStep={activeStep}
+            onSelectStep={setActiveStep}
+            onTriggerUpload={() => {
+              setActiveStep('hunt');
+              setTimeout(() => fileInputRef.current?.click(), 50);
+            }}
+            onOpenMobileCapture={() => {
+              void refreshBridgeStatus();
+              setMobileCaptureOpen(true);
+            }}
+            mobileBridgeOnline={mobileBridgeOnline}
+            chatbotOpen={chatbotOpen}
+            onToggleChatbot={() => setChatbotOpen((v) => !v)}
+            onSwitchToZenMode={() => handleSetUiMode('zen')}
+            onOpenRevenueDrawer={() => setRevenueDrawerOpen(true)}
+            errorLogCount={errorLogCount}
+          />
 
       <UnifiedMobilePipelineBar
         activeStep={activeStep}
@@ -4472,6 +5362,7 @@ export const App: React.FC = () => {
             onChangeYoutubeUrl={handleChangeYoutubeUrl}
             mediaSource={mediaSource}
             uploadProgress={uploadProgress}
+            liveProgress={liveProgress}
             onUploadFile={handleUploadFile}
             onGenerateSample={handleGenerateSample}
             analyzing={analyzing}
@@ -4612,6 +5503,10 @@ export const App: React.FC = () => {
             onRegenerateSocialPack={handleRegenerateSocialPack}
             onLogToPortfolio={handleLogToPortfolio}
             onUpdateJobPublish={handleUpdateJobPublish}
+            autoUploadPrivateToYouTube={autoUploadPrivateToYouTube}
+            onToggleAutoUploadPrivateToYouTube={handleToggleAutoUploadPrivate}
+            autoUploadStatusMsg={autoUploadStatusMsg}
+            onUploadJobPrivate={uploadRenderedJobPrivately}
             onBackToHunt={() => setActiveStep('hunt')}
           />
         )}
@@ -4640,6 +5535,7 @@ export const App: React.FC = () => {
             testingTermux={testingTermux}
             termuxOnline={mobileBridgeOnline}
             termuxTunnelUrl={mobileBridge.tunnelUrl}
+            termuxPairingCode={mobileBridge.pairingCode}
             onTestTermuxBridge={async () => {
               await handleTestTermuxBridge();
             }}
@@ -4652,6 +5548,8 @@ export const App: React.FC = () => {
         onSelectStep={setActiveStep}
         errorLogCount={errorLogCount}
       />
+        </>
+      )}
       <OfflineIndicator />
       <GeminiChatbotDrawer
         contextSummary={chatContextSummary}

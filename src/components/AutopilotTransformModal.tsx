@@ -18,8 +18,8 @@ interface AutopilotTransformModalProps {
   title: string;
   config: TransformativeEditConfig;
   defaultSourceLabel?: string;
-  clipCount?: 1 | 3 | 5;
-  onChangeClipCount?: (count: 1 | 3 | 5) => void;
+  clipCount?: number;
+  onChangeClipCount?: (count: number) => void;
   onChangeConfig: (next: TransformativeEditConfig) => void;
   onCancel: () => void;
   onConfirm: (config: TransformativeEditConfig) => void;
@@ -243,11 +243,12 @@ export const AutopilotTransformModal: React.FC<AutopilotTransformModalProps> = (
             <span className="block text-[11px] font-bold text-slate-300">
               تعداد شورتس خروجی از این اپیزود (پردازش دسته‌ای):
             </span>
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-4 gap-1.5">
               {([
-                { value: 1, label: '۱ کلیپ سریع' },
-                { value: 3, label: '۳ کلیپ (استاندارد)' },
-                { value: 5, label: '۵ کلیپ کامل' },
+                { value: 3, label: '۳ شورت' },
+                { value: 4, label: '۴ شورت' },
+                { value: 5, label: '۵ شورت' },
+                { value: 6, label: '۶ شورت' },
               ] as const).map((opt) => (
                 <button
                   key={opt.value}

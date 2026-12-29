@@ -26,6 +26,7 @@ import {
   Sparkles,
   Trophy,
   Upload,
+  UploadCloud,
   Users,
   Video,
 } from 'lucide-react';
@@ -56,6 +57,7 @@ import {
   fetchActiveChannelIfTokenExists,
   getInMemoryYouTubeToken,
   subscribeYouTubeAuthUser,
+  switchYouTubeAccount,
 } from '../lib/youtubeAuth';
 import { BilingualSeoPanel } from './BilingualSeoPanel';
 
@@ -81,6 +83,10 @@ interface StepExportProps {
     variantLabel?: AbVariantLabel
   ) => void;
   onUpdateJobPublish: (jobId: string, publish: YouTubePublishRecord) => void;
+  autoUploadPrivateToYouTube?: boolean;
+  onToggleAutoUploadPrivateToYouTube?: (nextVal: boolean) => void;
+  autoUploadStatusMsg?: string | null;
+  onUploadJobPrivate?: (job: RenderJobResult) => Promise<{ ok: boolean; error?: string }>;
   onBackToHunt: () => void;
 }
 
@@ -142,6 +148,10 @@ export const StepExport: React.FC<StepExportProps> = ({
   onRegenerateSocialPack,
   onLogToPortfolio,
   onUpdateJobPublish,
+  autoUploadPrivateToYouTube = true,
+  onToggleAutoUploadPrivateToYouTube,
+  autoUploadStatusMsg,
+  onUploadJobPrivate,
   onBackToHunt,
 }) => {
   const [activeTab, setActiveTab] = useState<ExportTab>(
@@ -211,8 +221,34 @@ export const StepExport: React.FC<StepExportProps> = ({
   const [postFirstComment, setPostFirstComment] = useState(true);
   const [portfolioVariant, setPortfolioVariant] = useState<AbVariantLabel | ''>('A_HOOK');
   const [seqDownloading, setSeqDownloading] = useState(false);
+  const [batchUploadingPrivate, setBatchUploadingPrivate] = useState(false);
+  const [batchUploadProgressText, setBatchUploadProgressText] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogAction | null>(null);
   const [iranPeak, setIranPeak] = useState(() => getIranPeakWindowInfo());
+
+  const handleBatchUploadAllPrivate = async () => {
+    if (!onUploadJobPrivate || batchUploadingPrivate) return;
+    if (!getInMemoryYouTubeToken()) {
+      setPublishError('ابتدا دکمه «اتصال به کانال یوتیوب» را بزنید تا آپلود خصوصی انجام شود.');
+      return;
+    }
+    const pending = completedJobs.filter((j) => !j.youtubePublish);
+    if (pending.length === 0) return;
+    setBatchUploadingPrivate(true);
+    setPublishError(null);
+    let okCount = 0;
+    for (let i = 0; i < pending.length; i++) {
+      setBatchUploadProgressText(`آپلود خصوصی ${i + 1} از ${pending.length}...`);
+      const res = await onUploadJobPrivate(pending[i]);
+      if (res.ok) okCount += 1;
+    }
+    setBatchUploadProgressText(
+      okCount === pending.length
+        ? `${okCount} شورتس با موفقیت به‌صورت خصوصی در یوتیوب ذخیره شد!`
+        : `${okCount} از ${pending.length} شورتس آپلود شد.`
+    );
+    setBatchUploadingPrivate(false);
+  };
 
   const batchZipDownloadUrl = useMemo(() => {
     const names = completedJobs
@@ -298,6 +334,13 @@ export const StepExport: React.FC<StepExportProps> = ({
   const [pngCoverLoading, setPngCoverLoading] = useState(false);
   const [generatedCoverUrl, setGeneratedCoverUrl] = useState<string | null>(null);
   const [coverError, setCoverError] = useState<string | null>(null);
+
+  const [aiThumbLoading, setAiThumbLoading] = useState(false);
+  const [aiThumbUrl, setAiThumbUrl] = useState<string | null>(null);
+  const [aiThumbPrompt, setAiThumbPrompt] = useState<string | null>(null);
+  const [aiThumbWarning, setAiThumbWarning] = useState<string | null>(null);
+  const [aiThumbMeta, setAiThumbMeta] = useState<{ usedAi: boolean; modelUsed: string; frameSec: number } | null>(null);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
 
   const liveCoverSvg = useMemo(() => buildEditableCoverSvg(coverLayers), [coverLayers]);
 
@@ -394,6 +437,22 @@ export const StepExport: React.FC<StepExportProps> = ({
     await disconnectYouTubeAccount();
     setFirebaseUser(null);
     setYtChannel(null);
+  };
+
+  const handleSwitchYouTubeAccount = async () => {
+    setYtAuthLoading(true);
+    setYtAuthError(null);
+    try {
+      const { user, channel } = await switchYouTubeAccount();
+      setFirebaseUser(user);
+      setYtChannel(channel);
+    } catch (err) {
+      setYtAuthError(
+        err instanceof Error ? err.message : 'تغییر حساب گوگل ناموفق بود.'
+      );
+    } finally {
+      setYtAuthLoading(false);
+    }
   };
 
   const openPublishConfirmation = (job: RenderJobResult) => {
@@ -610,6 +669,63 @@ export const StepExport: React.FC<StepExportProps> = ({
     a.download = `soheil_cover_${candidate.id}.svg`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const handleGenerateAiThumbnail = async () => {
+    setAiThumbLoading(true);
+    setCoverError(null);
+    setAiThumbWarning(null);
+    try {
+      const resolvedSrc =
+        resolveClipMediaSource(
+          candidate.id,
+          recordedSourcesByClipId,
+          mediaSource?.sourceId
+        ) || undefined;
+      const res = await fetch('/api/cover/ai-thumbnail', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceId: resolvedSrc,
+          startSec: candidate.startSec,
+          endSec: candidate.endSec,
+          hookTitleFa: coverLayers.headline || candidate.hookHeadline,
+          clipTopic: `${candidate.category || 'finance'} — ${candidate.reasonSummary || candidate.hookHeadline}`,
+          subBadge: coverLayers.subBadge,
+          watermarkHandle: coverLayers.handle,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.thumbnailUrl) {
+        throw new Error(data.error || 'تولید تامبنیل هوش مصنوعی انجام نشد.');
+      }
+      setAiThumbUrl(data.thumbnailUrl);
+      setAiThumbPrompt(data.prompt || null);
+      setAiThumbWarning(data.warning || null);
+      setAiThumbMeta({
+        usedAi: Boolean(data.usedAi),
+        modelUsed: String(data.modelUsed || ''),
+        frameSec: Number(data.speakerFrameTimeSec || 0),
+      });
+      setGeneratedCoverUrl(data.thumbnailUrl);
+    } catch (err) {
+      setCoverError(
+        err instanceof Error ? err.message : 'خطا در تولید تامبنیل هوش مصنوعی.'
+      );
+    } finally {
+      setAiThumbLoading(false);
+    }
+  };
+
+  const handleCopyAiPrompt = async () => {
+    if (!aiThumbPrompt) return;
+    try {
+      await navigator.clipboard.writeText(aiThumbPrompt);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 1800);
+    } catch {
+      // Clipboard fallback ignored safely
+    }
   };
 
   const activeSourceReady =
@@ -904,7 +1020,132 @@ export const StepExport: React.FC<StepExportProps> = ({
 
             {activeTab === 'cover' && (
               <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                {/* AI Real-Face Clickbait Thumbnail Studio (Nano Banana) */}
+                <div
+                  data-testid="ai-thumbnail-panel"
+                  className="rounded-xl border border-emerald-500/35 bg-gradient-to-b from-emerald-950/35 to-[#0B0D12] p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-extrabold text-emerald-300 flex items-center gap-1.5">
+                        <Sparkles className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                        <span>تامبنیل کلیک‌بیت ۹:۱۶ با چهره واقعی (Nano Banana)</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400">
+                        استخراج بهترین فریم گوینده (۲۵٪ / ۵۰٪ / ۷۵٪)، نورپردازی زمردی/طلایی و تایپوگرافی فوق‌ضخیم فارسی
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="generate-ai-thumbnail-btn"
+                      onClick={handleGenerateAiThumbnail}
+                      disabled={aiThumbLoading}
+                      className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 text-xs font-extrabold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 transition-colors"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {aiThumbLoading ? 'در حال ساخت تامبنیل...' : 'ساخت تامبنیل هوش مصنوعی'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Optional 0.2s lead cover frame injection toggle */}
+                  <label
+                    data-testid="prepend-cover-frame-toggle"
+                    className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-[#080B11] px-3 py-2.5 cursor-pointer hover:border-amber-500/40 transition-colors"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settings.prependCoverFrame02s)}
+                      onChange={(e) =>
+                        onChangeSettings({ prependCoverFrame02s: e.target.checked })
+                      }
+                      className="mt-0.5 h-4 w-4 accent-amber-500 shrink-0"
+                    />
+                    <div className="space-y-0.5">
+                      <span className="block text-xs font-bold text-slate-100">
+                        تزریق کاور تامبنیل در فریم اول ویدیو (برای انتخاب کاور در موبایل یوتیوب)
+                      </span>
+                      <span className="block text-[10px] text-slate-400">
+                        هنگام رندر نهایی، یک فریم ۰.۲ ثانیه‌ای از کاور ۹:۱۶ به ابتدای فایل MP4 اضافه می‌شود تا در اپ یوتیوب به‌راحتی انتخاب شود.
+                      </span>
+                    </div>
+                  </label>
+
+                  {aiThumbWarning && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-950/25 p-2.5 text-[11px] text-amber-200">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-400" aria-hidden="true" />
+                      <span>{aiThumbWarning}</span>
+                    </div>
+                  )}
+
+                  {(aiThumbUrl || aiThumbPrompt) && (
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-12 items-start pt-1">
+                      {aiThumbUrl && (
+                        <div className="sm:col-span-5 space-y-2">
+                          <img
+                            src={aiThumbUrl}
+                            alt="تامبنیل ۹:۱۶ هوش مصنوعی"
+                            data-testid="ai-thumbnail-preview-img"
+                            className="mx-auto aspect-[9/16] w-full max-w-[200px] rounded-xl border border-emerald-500/50 object-cover shadow-2xl"
+                          />
+                          <a
+                            href={`${aiThumbUrl}?download=1`}
+                            download
+                            data-testid="download-ai-thumbnail-btn"
+                            className="mx-auto max-w-[200px] flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 text-xs font-extrabold text-slate-950 hover:bg-emerald-400"
+                          >
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>دانلود تامبنیل ۹:۱۶ (PNG)</span>
+                          </a>
+                          {aiThumbMeta && (
+                            <p className="text-center text-[10px] text-slate-400 font-mono-num">
+                              {aiThumbMeta.usedAi
+                                ? `AI: ${aiThumbMeta.modelUsed}`
+                                : 'Studio Grade Fallback'}
+                              {aiThumbMeta.frameSec > 0 ? ` · ${formatTimecode(aiThumbMeta.frameSec)}` : ''}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {aiThumbPrompt && (
+                        <div className={`${aiThumbUrl ? 'sm:col-span-7' : 'sm:col-span-12'} space-y-1.5`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-slate-300">
+                              پرامپت آماده کلیک‌بیت (قابل کپی)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleCopyAiPrompt}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[10px] font-bold text-slate-200 hover:bg-slate-700"
+                            >
+                              {copiedPrompt ? (
+                                <>
+                                  <Check className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+                                  <span>کپی شد</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" aria-hidden="true" />
+                                  <span>کپی پرامپت</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <pre
+                            dir="ltr"
+                            className="max-h-[180px] overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-slate-800 bg-[#06090F] p-2.5 text-[10px] leading-relaxed font-mono-num text-slate-300"
+                          >
+                            {aiThumbPrompt}
+                          </pre>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <span className="text-xs font-bold text-slate-200">
                     سفارشی‌سازی کاور اختصاصی ۹:۱۶ (لایه‌باز SVG / PNG)
                   </span>
@@ -1043,6 +1284,53 @@ export const StepExport: React.FC<StepExportProps> = ({
                 <span className="shrink-0 whitespace-nowrap rounded-md bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-1 text-[11px] font-bold text-emerald-300">
                   {completedJobs.length} ویدیو آماده
                 </span>
+              </div>
+
+              {/* Auto Private YouTube Backup & 1-Tap Upload All Bar */}
+              <div
+                data-testid="auto-private-yt-bar"
+                className="rounded-xl border border-rose-500/35 bg-[#0B0D12] p-3.5 space-y-2.5"
+              >
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <label className="flex items-start gap-2.5 cursor-pointer text-xs">
+                    <input
+                      type="checkbox"
+                      data-testid="auto-upload-private-yt-toggle"
+                      checked={autoUploadPrivateToYouTube}
+                      onChange={(e) => onToggleAutoUploadPrivateToYouTube?.(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-rose-500 shrink-0"
+                    />
+                    <span className="space-y-0.5">
+                      <span className="block font-extrabold text-slate-100">
+                        آپلود خودکار و خصوصی همه شورتس‌ها در یوتیوب بلافاصله بعد از رندر
+                      </span>
+                      <span className="block text-[11px] text-slate-400">
+                        با سئوی زنده دوزبانه به‌صورت Private ذخیره می‌شود تا در صورت رفرش یا بستن اپ هیچ ویدیویی پاک نشود.
+                      </span>
+                    </span>
+                  </label>
+                  {onUploadJobPrivate && completedJobs.some((j) => !j.youtubePublish) && (
+                    <button
+                      type="button"
+                      data-testid="batch-upload-private-yt-btn"
+                      disabled={batchUploadingPrivate}
+                      onClick={() => void handleBatchUploadAllPrivate()}
+                      className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3.5 text-xs font-extrabold text-white hover:bg-rose-500 disabled:opacity-50"
+                    >
+                      <UploadCloud className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        {batchUploadingPrivate
+                          ? batchUploadProgressText || 'در حال آپلود...'
+                          : `آپلود خصوصی همه (${completedJobs.filter((j) => !j.youtubePublish).length})`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+                {(autoUploadStatusMsg || batchUploadProgressText) && (
+                  <p className="text-[11px] font-semibold text-emerald-300">
+                    {batchUploadProgressText || autoUploadStatusMsg}
+                  </p>
+                )}
               </div>
 
               {/* 1-Tap Batch Download All Ready Shorts Bar */}
@@ -1352,6 +1640,17 @@ export const StepExport: React.FC<StepExportProps> = ({
                         : 'اتصال با Google به کانال یوتیوب'}
                   </span>
                 </button>
+                {firebaseUser && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSwitchYouTubeAccount()}
+                    disabled={ytAuthLoading}
+                    data-testid="switch-google-account-btn"
+                    className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 text-[11px] font-bold text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                  >
+                    ورود با جیمیل / کانال دیگر
+                  </button>
+                )}
               </div>
             ) : (
               <div className="space-y-4">

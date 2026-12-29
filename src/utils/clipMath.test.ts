@@ -3,14 +3,19 @@ import assert from 'node:assert/strict';
 import {
   AGENT_ROSTER,
   BGM_TRACK_CATALOG,
+  buildAbTitlePair,
   buildBilingualYouTubeSeo,
   buildEditableCoverSvg,
   buildHook3sUpgradePatch,
+  buildIranTehranPublishPlan,
   buildLearningPromptContextFromPortfolio,
   buildPortfolioMetrics,
+  buildProCtaStickerSchedule,
+  buildRelatedVideoHelper,
   buildSubtitlesFromTranscript,
   buildTimelineSegments,
   buildYtdlnisIntentUrl,
+  buildZenQuickEditPresetPatch,
   clampClipRange,
   computeAbVariantStats,
   computeCalloutSafeBox,
@@ -20,6 +25,7 @@ import {
   computeMobileQueueSliceWindows,
   computeNextTopicRecommendations,
   computePortfolioAnalytics,
+  computeRetentionWeightRecommendation,
   computeSpeakerCropOffsetX,
   computeVisualCueBox,
   computeZoomKeyframes,
@@ -39,9 +45,12 @@ import {
   getIranPeakWindowInfo,
   isDisallowedIpAddress,
   isValidCloudflareTunnelHostname,
+  maskPersianProfanity,
   normalizeAndExtractBridgeTunnelUrl,
   parseCropDetectBox,
+  stripPersianFillerWords,
   parseSafeExternalVideoUrl,
+  parseWebVttToTranscript,
   rebaseCandidateToRecordedClip,
   resolveClipMediaSource,
   SHARED_CONSENSUS_SKILLS,
@@ -784,6 +793,78 @@ test('getIranPeakWindowInfo detects Tehran peak windows and next peak timestamp'
   assert.ok(morningOff.nextPeakLabel.includes('۱۳:۱۵'));
 });
 
+test('buildIranTehranPublishPlan spaces slots in future Tehran peak windows and handles presets', () => {
+  // 2026-12-30 06:00 UTC == 09:30 IRST Wednesday (weekday)
+  const nowMs = Date.UTC(2026, 11, 30, 6, 0, 0);
+  const plan = buildIranTehranPublishPlan(5, { nowMs });
+  assert.equal(plan.length, 5);
+  assert.equal(plan[0].tehranTimeStr, '13:15');
+  assert.equal(plan[2].tehranTimeStr, '20:30');
+  assert.ok(Date.parse(plan[0].publishAtIso) > nowMs);
+  for (let i = 1; i < plan.length; i++) {
+    assert.ok(
+      Date.parse(plan[i].publishAtIso) > Date.parse(plan[i - 1].publishAtIso),
+      'Tehran schedule slots must be strictly increasing'
+    );
+  }
+  const preset = buildZenQuickEditPresetPatch('viral_energy');
+  assert.equal(preset.settingsPatch.flashForwardHook, true);
+  assert.equal(preset.settingsPatch.dynamicPunchZoom, true);
+  assert.equal(preset.settingsPatch.enableSfx, true);
+  assert.equal(preset.settingsPatch.normalizeLufs, true);
+});
+
+test('all 5 viral retention helpers (A/B title, related video, retention learning, filler trim) work accurately', () => {
+  const pair = buildAbTitlePair({ hookHeadline: 'این اشتباه پولتو می‌سوزونه' });
+  assert.ok(pair.titleA.length > 5 && pair.titleB.length > 5);
+  assert.notEqual(pair.titleA, pair.titleB);
+
+  const rel = buildRelatedVideoHelper('https://www.youtube.com/watch?v=abc123XYZ89', 'اپیزود ۶۷');
+  assert.ok(rel && rel.videoId === 'abc123XYZ89');
+  assert.ok(rel && rel.copyText.includes('abc123XYZ89'));
+  assert.equal(buildRelatedVideoHelper(''), null);
+
+  const rec = computeRetentionWeightRecommendation(
+    [
+      { category: 'تلنگر و چالش ذهن', views: 150000, avgPercentViewed: 98, viewedVsSwipedPct: 78 },
+      { category: 'حکمت و بیزینس', views: 12000, avgPercentViewed: 62, viewedVsSwipedPct: 54 },
+    ],
+    {
+      hookWeight: 1.4,
+      adviceWeight: 1.0,
+      storyWeight: 1.1,
+      controversyWeight: 1.2,
+      viralControversyThreshold: 65,
+      hookSensitivity: 72,
+      customInstructions: '',
+      targetClipCount: 5,
+    }
+  );
+  assert.equal(rec.hasEnoughData, true);
+  assert.equal(rec.topCategory, 'تلنگر و چالش ذهن');
+  assert.ok((rec.tuningPatch.controversyWeight ?? 0) >= 1.8);
+
+  const trimmed = stripPersianFillerWords([
+    {
+      id: 's1',
+      startSec: 0,
+      endSec: 3,
+      text: 'اِه امروز امم راز پول را می‌گویم',
+      words: [
+        { word: 'اِه', startSec: 0, endSec: 0.4 },
+        { word: 'امروز', startSec: 0.4, endSec: 1.0 },
+        { word: 'امم', startSec: 1.0, endSec: 1.4 },
+        { word: 'راز', startSec: 1.4, endSec: 1.9 },
+        { word: 'پول', startSec: 1.9, endSec: 2.5 },
+        { word: 'را', startSec: 2.5, endSec: 2.7 },
+        { word: 'می‌گویم', startSec: 2.7, endSec: 3.0 },
+      ],
+    },
+  ]);
+  assert.equal(trimmed.removedCount, 2);
+  assert.equal(trimmed.segments[0].text, 'امروز راز پول را می‌گویم');
+});
+
 test('portfolio retention fields aggregate into analytics and learning prompt context', () => {
   const entries = [
     {
@@ -895,6 +976,72 @@ test('computeAbVariantStats & computeNextTopicRecommendations score A vs B and f
   assert.ok(ctx.includes('تست A/B قلاب'));
   assert.ok(ctx.includes('نسخه A'));
 });
+
+test('maskPersianProfanity masks Persian, English, and consecutive profanity without touching clean words', () => {
+  const clean = maskPersianProfanity('درآمد دلاری با مهارت واقعی و کسب‌وکار سالم ساخته می‌شود.');
+  assert.equal(clean.hits.length, 0);
+  assert.equal(clean.masked, 'درآمد دلاری با مهارت واقعی و کسب‌وکار سالم ساخته می‌شود.');
+
+  const dirty = maskPersianProfanity('این fuck shit و بیشرف گوه کاملا اشتباه است!');
+  assert.ok(dirty.hits.length >= 4);
+  assert.equal(dirty.masked.includes('fuck'), false);
+  assert.equal(dirty.masked.includes('shit'), false);
+  assert.equal(dirty.masked.includes('بیشرف'), false);
+  assert.equal(dirty.masked.includes('گوه'), false);
+  assert.ok(dirty.masked.includes('***'));
+});
+
+test('parseWebVttToTranscript parses timestamps, strips HTML tags, deduplicates rolling cues, and handles empty input', () => {
+  assert.deepEqual(parseWebVttToTranscript(''), { fullText: '', segments: [] });
+
+  const sampleVtt = [
+    'WEBVTT',
+    'Kind: captions',
+    'Language: fa',
+    '',
+    '00:00:01.000 --> 00:00:03.200 align:start position:0%',
+    '<c>سلام</c> به همه',
+    '',
+    '00:00:03.200 --> 00:00:05.500',
+    'سلام به همه دوستان عزیز',
+    '',
+    '00:00:05.600 --> 00:00:07.800',
+    'سلام به همه دوستان عزیز',
+    '',
+    '00:00:08.000 --> 00:00:11.000',
+    'راز پول واقعی &amp; مهارت است',
+  ].join('\n');
+
+  const parsed = parseWebVttToTranscript(sampleVtt);
+  assert.equal(parsed.segments.length, 3);
+  assert.equal(parsed.segments[0].text, 'سلام به همه');
+  assert.equal(parsed.segments[0].startSec, 1);
+  assert.equal(parsed.segments[1].text, 'دوستان عزیز');
+  assert.equal(parsed.segments[2].text, 'راز پول واقعی & مهارت است');
+  assert.ok(parsed.fullText.includes('[1s] سلام به همه'));
+  assert.ok(parsed.fullText.includes('[8s] راز پول واقعی & مهارت است'));
+});
+
+test('buildProCtaStickerSchedule schedules all 6 engagement stickers cleanly after 3s hook without overlapping', () => {
+  const schedule = buildProCtaStickerSchedule({
+    durationSec: 46,
+    callouts: [{ id: 'co1', text: 'آمار مهم', startSec: 12, endSec: 14, style: 'accent' }],
+    visualCues: [{ id: 'vc1', title: 'نمودار', motif: 'chart_up', startSec: 20, endSec: 22 }],
+    pinnedQuestion: 'نظرت چیه؟',
+  });
+  assert.equal(schedule.length, 6);
+  const kinds = schedule.map((c) => c.kind);
+  assert.deepEqual(kinds, ['like', 'pinned_comment', 'comment', 'share', 'subscribe', 'bell']);
+  assert.ok(schedule[0].startSec >= 3.5);
+  assert.ok(schedule[1].label.includes('کامنت پین‌شده'));
+  for (let i = 1; i < schedule.length; i++) {
+    assert.ok(schedule[i].startSec >= schedule[i - 1].endSec, 'Stickers must not overlap');
+  }
+  const box = computeCtaOverlayBox(0);
+  assert.ok(box.x >= SHORTS_SAFE_ZONE.safeLeftX);
+  assert.ok(box.x + box.width < SHORTS_SAFE_ZONE.rightRailMinX);
+});
+
 
 
 

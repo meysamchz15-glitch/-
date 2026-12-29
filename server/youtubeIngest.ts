@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import type { EpisodeSummary } from '../src/shared/types';
@@ -569,9 +570,16 @@ export async function attemptYtDlpDownload(
   ];
 
   // Optional private self-hosted cookie file (never exposed in UI or committed to git)
-  const cookiesFile = process.env.YTDLP_COOKIES_FILE?.trim();
-  if (cookiesFile && fs.existsSync(cookiesFile)) {
-    args.push('--cookies', cookiesFile);
+  const cookieCandidates = [
+    process.env.YTDLP_COOKIES_FILE?.trim() || '',
+    path.join(process.cwd(), 'cookies.txt'),
+    path.join(process.cwd(), '.studio-data', 'cookies.txt'),
+  ].filter(Boolean);
+  for (const ck of cookieCandidates) {
+    if (fs.existsSync(ck)) {
+      args.push('--cookies', ck);
+      break;
+    }
   }
 
   if (

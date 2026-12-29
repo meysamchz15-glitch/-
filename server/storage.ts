@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  ChatMessage,
   ClipCandidate,
   ClippedHistoryRecord,
   CrmLead,
@@ -32,6 +33,7 @@ export interface StudioDatabase {
   crmLeads: CrmLead[];
   jobs: Record<string, RenderJobResult>;
   mobileBridge: MobileBridgeConfig;
+  chatHistory: ChatMessage[];
 }
 
 const DEFAULT_SAVED_CHANNELS: SavedChannel[] = [
@@ -93,6 +95,7 @@ const DEFAULT_DB: StudioDatabase = {
   crmLeads: [],
   jobs: {},
   mobileBridge: createDefaultMobileBridge(),
+  chatHistory: [],
 };
 
 export function ensureStudioDirs(): void {
@@ -156,6 +159,7 @@ export function readDb(): StudioDatabase {
       crmLeads: Array.isArray(parsed.crmLeads) ? parsed.crmLeads : [],
       jobs: parsed.jobs && typeof parsed.jobs === 'object' ? parsed.jobs : {},
       mobileBridge,
+      chatHistory: Array.isArray(parsed.chatHistory) ? parsed.chatHistory.slice(-120) : [],
     };
     if (!hasPairingCode) {
       writeDb(db);

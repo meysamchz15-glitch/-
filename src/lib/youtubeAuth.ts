@@ -53,7 +53,8 @@ export function subscribeYouTubeAuthUser(
 }
 
 export async function connectYouTubeWithGoogle(
-  forceConsent = false
+  forceConsent = false,
+  forceSelectAccount = true
 ): Promise<{
   user: User;
   accessToken: string;
@@ -64,9 +65,12 @@ export async function connectYouTubeWithGoogle(
   for (const scope of YOUTUBE_OAUTH_SCOPES) {
     provider.addScope(scope);
   }
+  const promptParts: string[] = [];
+  if (forceSelectAccount) promptParts.push('select_account');
+  if (forceConsent) promptParts.push('consent');
   provider.setCustomParameters({
     include_granted_scopes: 'true',
-    ...(forceConsent ? { prompt: 'consent' } : {}),
+    ...(promptParts.length > 0 ? { prompt: promptParts.join(' ') } : {}),
   });
 
   const result = await signInWithPopup(auth, provider);
@@ -122,3 +126,13 @@ export async function disconnectYouTubeAccount(): Promise<void> {
   const auth = getFirebaseAuth();
   await signOut(auth);
 }
+
+export async function switchYouTubeAccount(): Promise<{
+  user: User;
+  accessToken: string;
+  channel: YouTubeChannelInfo;
+}> {
+  await disconnectYouTubeAccount();
+  return connectYouTubeWithGoogle(true, true);
+}
+

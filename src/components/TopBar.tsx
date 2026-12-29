@@ -22,6 +22,7 @@ interface TopBarProps {
   mobileBridgeOnline?: boolean;
   chatbotOpen: boolean;
   onToggleChatbot: () => void;
+  onSwitchToZenMode?: () => void;
   errorLogCount?: number;
 }
 
@@ -47,6 +48,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   mobileBridgeOnline = false,
   chatbotOpen,
   onToggleChatbot,
+  onSwitchToZenMode,
   errorLogCount = 0,
 }) => {
   return (
@@ -100,6 +102,16 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {/* Zone 3: Compact Utility Triggers + Primary Action */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {onSwitchToZenMode && (
+            <button
+              type="button"
+              data-testid="switch-to-zen-mode-btn"
+              onClick={onSwitchToZenMode}
+              className="inline-flex h-11 sm:h-9 items-center justify-center rounded-lg border border-amber-400/40 bg-amber-500/12 px-2.5 text-[11px] font-extrabold text-amber-200 hover:bg-amber-500/20 transition-colors whitespace-nowrap shrink-0"
+            >
+              نمای خلوت
+            </button>
+          )}
           {onOpenRevenueDrawer && (
             <button
               type="button"

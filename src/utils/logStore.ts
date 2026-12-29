@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { StudioLogEntry, StudioLogLevel, StudioLogSource } from '../shared/types';
 import { mergeAndSortStudioLogs } from './diagnostics';
+import { diagnoseErrorText } from './errorKnowledge';
 
 const MAX_CLIENT_LOGS = 180;
 let clientSeq = 1;
@@ -31,6 +32,25 @@ export function pushClientLog(input: {
 }): StudioLogEntry {
   const id = input.id || `cli-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const idx = clientEntries.findIndex((e) => e.id === id);
+
+  // Auto-enrich error/warning entries with root cause & fix from errorKnowledge
+  let autoCause = input.cause;
+  let autoSuggestion = input.suggestion;
+  if ((input.level === 'error' || input.level === 'warning') && (!autoCause || !autoSuggestion)) {
+    const diag = diagnoseErrorText(`${input.title} | ${input.detail}`, {
+      source: input.source || 'client',
+      httpStatus: input.httpStatus,
+    });
+    if (diag.ruleId !== 'unknown_error') {
+      if (!autoCause) autoCause = diag.causeFa;
+      if (!autoSuggestion) {
+        autoSuggestion = diag.termuxCommand
+          ? `${diag.quickFixFa} | دستور Termux: ${diag.termuxCommand}`
+          : diag.quickFixFa;
+      }
+    }
+  }
+
   const entry: StudioLogEntry = {
     id,
     seq: idx >= 0 ? clientEntries[idx].seq : clientSeq++,
@@ -40,8 +60,8 @@ export function pushClientLog(input: {
     stage: input.stage,
     title: input.title,
     detail: input.detail,
-    cause: input.cause,
-    suggestion: input.suggestion,
+    cause: autoCause,
+    suggestion: autoSuggestion,
     endpoint: input.endpoint,
     httpStatus: input.httpStatus,
     durationMs: input.durationMs,
@@ -193,3 +213,88 @@ export function useStudioLogs(activePolling: boolean) {
     clearAll: clearAllStudioLogs,
   };
 }
+
+let globalCatcherInstalled = false;
+const recentGlobalErrors = new Map<string, number>();
+
+/**
+ * Installs idempotent, throttled listeners for uncaught runtime errors and
+ * unhandled promise rejections so nothing fails silently outside live logs.
+ */
+export function installGlobalErrorCatcher(): () => void {
+  if (typeof window === 'undefined' || globalCatcherInstalled) {
+    return () => {};
+  }
+  globalCatcherInstalled = true;
+
+  const shouldEmit = (sig: string): boolean => {
+    const now = Date.now();
+    const last = recentGlobalErrors.get(sig) ?? 0;
+    if (now - last < 10_000) return false;
+    recentGlobalErrors.set(sig, now);
+    if (recentGlobalErrors.size > 40) {
+      for (const [k, t] of recentGlobalErrors) {
+        if (now - t > 30_000) recentGlobalErrors.delete(k);
+      }
+    }
+    return true;
+  };
+
+  const onWindowError = (event: ErrorEvent) => {
+    const rawMsg = event.message || event.error?.message || 'خطای غیرمنتظره مرورگر';
+    // Ignore benign ResizeObserver & HMR websocket noise
+    if (/resizeobserver|websocket/i.test(rawMsg)) return;
+    if (!shouldEmit(`err:${rawMsg}`)) return;
+    const diag = diagnoseErrorText(event.error || rawMsg, { source: 'client' });
+    pushClientLog({
+      source: diag.category === 'termux' || diag.category === 'tunnel' ? 'termux' : 'client',
+      level: 'error',
+      stage: 'محافظ خطا',
+      title: diag.ruleId !== 'unknown_error' ? diag.titleFa : 'خطای پیش‌بینی‌نشده در رابط کاربری',
+      detail: rawMsg.slice(0, 320),
+      cause: diag.causeFa,
+      suggestion: diag.quickFixFa,
+    });
+  };
+
+  const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+    const reason = event.reason;
+    const rawMsg =
+      reason instanceof Error
+        ? reason.message
+        : typeof reason === 'string'
+          ? reason
+          : 'درخواست ناموفق در پس‌زمینه';
+    if (!rawMsg || /aborterror|resizeobserver|websocket/i.test(rawMsg)) return;
+    // Ignore expected offline localhost probes during idle polling
+    if (/127\.0\.0\.1:8787|failed to fetch/i.test(rawMsg)) return;
+    if (!shouldEmit(`rej:${rawMsg}`)) return;
+    const diag = diagnoseErrorText(reason || rawMsg, { source: 'client' });
+    pushClientLog({
+      source:
+        diag.category === 'termux' || diag.category === 'tunnel'
+          ? 'termux'
+          : diag.category === 'gemini'
+            ? 'gemini'
+            : diag.category === 'youtube'
+              ? 'youtube'
+              : 'client',
+      level: diag.severity === 'critical' ? 'error' : 'warning',
+      stage: 'محافظ خطا',
+      title: diag.ruleId !== 'unknown_error' ? diag.titleFa : 'خطای کنترل‌نشده در عملیات پس‌زمینه',
+      detail: rawMsg.slice(0, 320),
+      cause: diag.causeFa,
+      suggestion: diag.quickFixFa,
+    });
+  };
+
+  window.addEventListener('error', onWindowError);
+  window.addEventListener('unhandledrejection', onUnhandledRejection);
+
+  return () => {
+    window.removeEventListener('error', onWindowError);
+    window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    globalCatcherInstalled = false;
+  };
+}
+

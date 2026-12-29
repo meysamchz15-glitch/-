@@ -33,6 +33,7 @@ import {
   parseCropDetectBox,
   type CropBox,
 } from '../src/utils/clipMath';
+import { buildThumbnailWordLines } from '../src/utils/thumbnailTuning';
 
 const execFileAsync = promisify(execFile);
 
@@ -1059,29 +1060,76 @@ async function renderCtaBadgePng(params: {
   outPath: string;
   cta: CtaOverlayCue;
 }): Promise<void> {
-  const accent =
-    params.cta.kind === 'subscribe'
-      ? '#EF4444'
-      : params.cta.kind === 'like'
-        ? '#F59E0B'
-        : params.cta.kind === 'comment'
-          ? '#38BDF8'
-          : '#34D399';
-  const label = escapeXml(params.cta.label.trim().slice(0, 34) || 'سابسکرایب و لایک فراموش نشه');
+  const palette: Record<
+    CtaOverlayCue['kind'],
+    { accent: string; badgeBg: string; fallback: string; iconSvg: string; pillTag?: string }
+  > = {
+    subscribe: {
+      accent: '#EF4444',
+      badgeBg: '#DC2626',
+      fallback: 'برای نکات بیشتر سابسکرایب کن',
+      iconSvg: '<polygon points="392,33 412,44 392,55" fill="#FFFFFF"/>',
+    },
+    like: {
+      accent: '#F59E0B',
+      badgeBg: '#F59E0B',
+      fallback: 'اگه مفید بود لایک یادت نره',
+      iconSvg:
+        '<path d="M393 48h4v-11h-4v11zm6-11v11h8.5c1.1 0 2-.8 2.2-1.9l1.2-6c.2-1.3-.8-2.5-2.1-2.5H404l.8-3.8c.2-.9-.5-1.8-1.5-1.8h-.5l-3.8 5z" fill="#0F172A"/>',
+    },
+    comment: {
+      accent: '#38BDF8',
+      badgeBg: '#0EA5E9',
+      fallback: 'نظرت رو توی کامنت بنویس',
+      iconSvg:
+        '<path d="M389 36c0-2.2 1.8-4 4-4h16c2.2 0 4 1.8 4 4v11c0 2.2-1.8 4-4 4h-9l-6 5v-5h-1c-2.2 0-4-1.8-4-4V36z" fill="#FFFFFF"/>',
+    },
+    share: {
+      accent: '#34D399',
+      badgeBg: '#10B981',
+      fallback: 'بفرست برای دوستان و آشنایان',
+      iconSvg:
+        '<path d="M402 33v6c-7 1-11 5.5-12 12 2.5-3.5 6.5-5.2 12-5.2v5.7l10-9.2-10-9.3z" fill="#062218"/>',
+    },
+    bell: {
+      accent: '#FACC15',
+      badgeBg: '#EAB308',
+      fallback: 'زنگوله رو روی همه فعال کن',
+      pillTag: 'همه',
+      iconSvg:
+        '<path d="M401 31c-4.4 0-7.5 3.3-7.5 7.5v5.5l-2.5 3v1.5h20V47l-2.5-3v-5.5c0-4.2-3.1-7.5-7.5-7.5zm0 22c1.9 0 3.4-1.3 3.8-3h-7.6c.4 1.7 1.9 3 3.8 3z" fill="#0F172A"/>',
+    },
+    pinned_comment: {
+      accent: '#A855F7',
+      badgeBg: '#9333EA',
+      fallback: 'جواب سوال کامنت پین‌شده رو بده',
+      iconSvg:
+        '<path d="M396 32h10v3l-2 2v5l3.5 3.5v2h-5.2V55h-2.6v-7.5H394.5v-2L398 42v-5l-2-2v-3z" fill="#FFFFFF"/>',
+    },
+  };
+
+  const cfg = palette[params.cta.kind] || palette.subscribe;
+  const label = escapeXml(params.cta.label.trim().slice(0, 34) || cfg.fallback);
 
   const svg = `
-  <svg width="410" height="86" xmlns="http://www.w3.org/2000/svg">
+  <svg width="448" height="88" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <filter id="ctaDrop" x="-10%" y="-15%" width="120%" height="140%">
-        <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.72"/>
+        <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.78"/>
       </filter>
     </defs>
     <g filter="url(#ctaDrop)">
-      <rect x="6" y="6" width="398" height="74" rx="22" fill="rgba(11,15,24,0.92)" stroke="${accent}" stroke-width="3"/>
-      <circle cx="362" cy="43" r="20" fill="${accent}"/>
-      <polygon points="356,33 374,43 356,53" fill="#FFFFFF"/>
-      <text x="184" y="51" text-anchor="middle" direction="rtl" unicode-bidi="embed"
-        fill="#F8FAFC" font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="23" font-weight="900">
+      <rect x="6" y="6" width="436" height="76" rx="22" fill="rgba(9,13,22,0.94)" stroke="${cfg.accent}" stroke-width="3.2"/>
+      <circle cx="401" cy="44" r="24" fill="${cfg.badgeBg}"/>
+      ${cfg.iconSvg}
+      ${
+        cfg.pillTag
+          ? `<rect x="20" y="15" width="48" height="22" rx="8" fill="${cfg.accent}"/>
+             <text x="44" y="31" text-anchor="middle" direction="rtl" fill="#090D16" font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="13" font-weight="900">${cfg.pillTag}</text>`
+          : ''
+      }
+      <text x="${cfg.pillTag ? '220' : '198'}" y="51" text-anchor="middle" direction="rtl" unicode-bidi="embed"
+        fill="#F8FAFC" font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="21" font-weight="900">
         ${label}
       </text>
     </g>
@@ -1231,6 +1279,302 @@ export async function renderReelsCoverPng(params: {
   }
 }
 
+export async function extractBestSpeakerFrame(
+  clipPath: string,
+  outputImgPath: string,
+  rangeStartSec?: number,
+  rangeEndSec?: number
+): Promise<{ path: string; timeSec: number; sizeBytes: number }> {
+  if (!fs.existsSync(clipPath)) {
+    throw new Error('فایل ویدیویی برای استخراج چهره گوینده یافت نشد.');
+  }
+  const probe = await probeMedia(clipPath).catch(() => ({
+    durationSec: 30,
+    width: 1080,
+    height: 1920,
+    hasAudio: true,
+    fps: 30,
+  }));
+
+  const safeStart =
+    typeof rangeStartSec === 'number' && Number.isFinite(rangeStartSec) && rangeStartSec >= 0
+      ? rangeStartSec
+      : 0;
+  const safeEnd =
+    typeof rangeEndSec === 'number' &&
+    Number.isFinite(rangeEndSec) &&
+    rangeEndSec > safeStart + 1
+      ? Math.min(rangeEndSec, Math.max(safeStart + 1, probe.durationSec || rangeEndSec))
+      : Math.max(safeStart + 2, probe.durationSec || 30);
+
+  const span = Math.max(1, safeEnd - safeStart);
+  const candidateFractions = [0.25, 0.5, 0.75];
+  const candidatePaths: Array<{ path: string; timeSec: number; sizeBytes: number }> = [];
+
+  for (let i = 0; i < candidateFractions.length; i += 1) {
+    const t = Math.round((safeStart + span * candidateFractions[i]) * 100) / 100;
+    const tempPath = `${outputImgPath}.cand_${i}.jpg`;
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-ss',
+          String(Math.max(0, t)),
+          '-i',
+          clipPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920',
+          '-q:v',
+          '2',
+          tempPath,
+        ],
+        { timeout: 15000 }
+      );
+      if (fs.existsSync(tempPath)) {
+        const sizeBytes = fs.statSync(tempPath).size;
+        candidatePaths.push({ path: tempPath, timeSec: t, sizeBytes });
+      }
+    } catch {
+      fs.rmSync(tempPath, { force: true });
+    }
+  }
+
+  if (candidatePaths.length === 0) {
+    throw new Error('استخراج فریم باکیفیت از ویدیو ناموفق بود.');
+  }
+
+  candidatePaths.sort((a, b) => b.sizeBytes - a.sizeBytes);
+  const winner = candidatePaths[0];
+  fs.mkdirSync(path.dirname(outputImgPath), { recursive: true });
+  fs.copyFileSync(winner.path, outputImgPath);
+
+  for (const cand of candidatePaths) {
+    fs.rmSync(cand.path, { force: true });
+  }
+
+  return {
+    path: outputImgPath,
+    timeSec: winner.timeSec,
+    sizeBytes: winner.sizeBytes,
+  };
+}
+
+export async function compositePersianThumbnailText(params: {
+  baseImgPath: string;
+  hookTitleFa: string;
+  outPath: string;
+  subBadge?: string;
+  watermarkHandle?: string;
+  applyFallbackStudioGrade?: boolean;
+}): Promise<void> {
+  const tokenLines = buildThumbnailWordLines(params.hookTitleFa, 16, 3);
+  const subBadgeText = escapeXml(
+    (params.subBadge || 'سهیل اقتصادی · وایرال').trim().slice(0, 36)
+  );
+  const handleText = escapeXml(
+    (params.watermarkHandle || '@soheil_eghtesadi').trim().slice(0, 32)
+  );
+
+  // Upper-middle safe zone: y = 22% (422px) to 42% (806px) on 1080x1920
+  const startLineY = tokenLines.length === 1 ? 650 : tokenLines.length === 2 ? 600 : 548;
+  const lineStep = 104;
+  const fontSize = tokenLines.length >= 3 ? 76 : tokenLines.length === 2 ? 84 : 92;
+
+  const linesSvg = tokenLines
+    .map((tokens, lineIdx) => {
+      const y = startLineY + lineIdx * lineStep;
+      const tspans = tokens
+        .map((tk) => `<tspan fill="${tk.color}">${escapeXml(tk.text)}</tspan>`)
+        .join(' ');
+      return `
+        <text x="540" y="${y}" text-anchor="middle" direction="rtl" unicode-bidi="embed"
+          font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="${fontSize}" font-weight="900"
+          stroke="#000000" stroke-width="18" stroke-linejoin="round" paint-order="stroke fill"
+          filter="url(#textGlow)">
+          ${tspans}
+        </text>`;
+    })
+    .join('');
+
+  const fallbackGradeOverlay = params.applyFallbackStudioGrade
+    ? `
+      <radialGradient id="emeraldRim" cx="12%" cy="55%" r="60%">
+        <stop offset="0%" stop-color="#10B981" stop-opacity="0.48"/>
+        <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="goldRim" cx="90%" cy="50%" r="55%">
+        <stop offset="0%" stop-color="#FACC15" stop-opacity="0.42"/>
+        <stop offset="100%" stop-color="#FACC15" stop-opacity="0"/>
+      </radialGradient>`
+    : '';
+
+  const overlaySvg = `
+  <svg width="1080" height="1920" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="topDarkScrim" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#05080D" stop-opacity="0.88"/>
+        <stop offset="22%" stop-color="#05080D" stop-opacity="0.72"/>
+        <stop offset="44%" stop-color="#05080D" stop-opacity="0.58"/>
+        <stop offset="68%" stop-color="#05080D" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="#05080D" stop-opacity="0.78"/>
+      </linearGradient>
+      <filter id="textGlow" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.95"/>
+      </filter>
+      ${fallbackGradeOverlay}
+    </defs>
+    <rect width="1080" height="1920" fill="url(#topDarkScrim)"/>
+    ${
+      params.applyFallbackStudioGrade
+        ? `<rect width="1080" height="1920" fill="url(#emeraldRim)"/>
+           <rect width="1080" height="1920" fill="url(#goldRim)"/>`
+        : ''
+    }
+    <rect x="275" y="422" width="530" height="62" rx="31" fill="#10B981" fill-opacity="0.96" stroke="#000000" stroke-width="4"/>
+    <text x="540" y="464" text-anchor="middle" direction="rtl" unicode-bidi="embed"
+      fill="#052E16" font-family="Vazirmatn, Noto Sans Arabic, sans-serif" font-size="30" font-weight="900">
+      ${subBadgeText}
+    </text>
+    ${linesSvg}
+    <rect x="330" y="1715" width="420" height="58" rx="29" fill="rgba(5,8,13,0.78)" stroke="#FACC15" stroke-width="3"/>
+    <text x="540" y="1754" text-anchor="middle" fill="#FACC15"
+      font-family="IBM Plex Mono, Vazirmatn, sans-serif" font-size="28" font-weight="800">
+      ${handleText}
+    </text>
+  </svg>`;
+
+  let pipeline = sharp(params.baseImgPath).resize(1080, 1920, { fit: 'cover', position: 'center' });
+  if (params.applyFallbackStudioGrade) {
+    pipeline = pipeline.modulate({ brightness: 0.94, saturation: 1.25 }).linear(1.16, -12);
+  }
+  await pipeline
+    .composite([{ input: Buffer.from(overlaySvg), top: 0, left: 0 }])
+    .png()
+    .toFile(params.outPath);
+}
+
+export async function prependCoverFrameToMp4(
+  mp4Path: string,
+  coverImgPath: string,
+  durationSec = 0.2
+): Promise<boolean> {
+  if (!fs.existsSync(mp4Path) || !fs.existsSync(coverImgPath)) {
+    return false;
+  }
+  const safeDur = Math.max(0.1, Math.min(1.0, Number(durationSec) || 0.2));
+  const tempOut = `${mp4Path}.leadcover.mp4`;
+  try {
+    const probe = await probeMedia(mp4Path).catch(() => ({
+      durationSec: 30,
+      width: 1080,
+      height: 1920,
+      hasAudio: true,
+      fps: 30,
+    }));
+    const w = Math.max(360, probe.width || 1080);
+    const h = Math.max(640, probe.height || 1920);
+    const fps = Math.max(24, Math.min(60, Math.round(probe.fps || 30)));
+
+    if (probe.hasAudio) {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-loop',
+          '1',
+          '-t',
+          String(safeDur),
+          '-framerate',
+          String(fps),
+          '-i',
+          coverImgPath,
+          '-f',
+          'lavfi',
+          '-t',
+          String(safeDur),
+          '-i',
+          'anullsrc=channel_layout=stereo:sample_rate=48000',
+          '-i',
+          mp4Path,
+          '-filter_complex',
+          `[0:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1,format=yuv420p[cv];` +
+            `[2:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1,format=yuv420p,fps=${fps}[mv];` +
+            `[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[ca];` +
+            `[2:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[ma];` +
+            `[cv][ca][mv][ma]concat=n=2:v=1:a=1[outv][outa]`,
+          '-map',
+          '[outv]',
+          '-map',
+          '[outa]',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '20',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '160k',
+          '-movflags',
+          '+faststart',
+          tempOut,
+        ],
+        { timeout: 60000 }
+      );
+    } else {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-loop',
+          '1',
+          '-t',
+          String(safeDur),
+          '-framerate',
+          String(fps),
+          '-i',
+          coverImgPath,
+          '-i',
+          mp4Path,
+          '-filter_complex',
+          `[0:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1,format=yuv420p[cv];` +
+            `[1:v]scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h},setsar=1,format=yuv420p,fps=${fps}[mv];` +
+            `[cv][mv]concat=n=2:v=1:a=0[outv]`,
+          '-map',
+          '[outv]',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '20',
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          tempOut,
+        ],
+        { timeout: 60000 }
+      );
+    }
+
+    if (fs.existsSync(tempOut) && fs.statSync(tempOut).size > 1000) {
+      fs.renameSync(tempOut, mp4Path);
+      return true;
+    }
+    return false;
+  } catch {
+    fs.rmSync(tempOut, { force: true });
+    return false;
+  }
+}
+
 export async function renderVerticalShort(params: {
   workDir: string;
   sourcePath: string;
@@ -1247,6 +1591,7 @@ export async function renderVerticalShort(params: {
   visualCues?: VisualCue[];
   ctaOverlays?: CtaOverlayCue[];
   sfxCues?: SfxCue[];
+  profanityIntervals?: Array<{ startSec: number; endSec: number; word?: string }>;
   onProgress?: (progress: number, message: string) => void;
 }): Promise<{ finalDurationSec: number; jumpCutsRemovedSec: number; sfxCount: number }> {
   fs.mkdirSync(params.workDir, { recursive: true });
@@ -1340,7 +1685,7 @@ export async function renderVerticalShort(params: {
 
   const ctaOverlayPaths: Array<{ path: string; cta: CtaOverlayCue }> = [];
   if (params.settings.showCtaOverlays !== false && params.ctaOverlays?.length) {
-    for (let i = 0; i < Math.min(2, params.ctaOverlays.length); i++) {
+    for (let i = 0; i < Math.min(6, params.ctaOverlays.length); i++) {
       const cta = params.ctaOverlays[i];
       const p = path.join(params.workDir, `cta_${i}.png`);
       await renderCtaBadgePng({ outPath: p, cta });
@@ -1592,10 +1937,10 @@ export async function renderVerticalShort(params: {
     lastV = 'vfx_out';
   }
 
-  // 6c. Transformative 5-Agent Editorial Grade & Texture (when enabled)
+  // 6c. Transformative 5-Agent Editorial Grade, Micro-Speed & Anti-Copyright Shield (when enabled)
   if (tf?.enabled && tf.autoColorGrade) {
     filters.push(
-      `[${lastV}]eq=contrast=1.07:brightness=0.015:saturation=1.12,colorbalance=rs=0.02:gs=0.0:bs=-0.02[vgrade]`
+      `[${lastV}]eq=contrast=1.06:saturation=1.08:brightness=0.01,unsharp=3:3:0.4,colorbalance=rs=0.02:gs=0.0:bs=-0.02[vgrade]`
     );
     lastV = 'vgrade';
   }
@@ -1609,20 +1954,38 @@ export async function renderVerticalShort(params: {
   }
 
   if (tf?.enabled && tf.antiRepeatMotion) {
+    // Smooth continuous micro-zoom between 1.04x and 1.12x to break static frame fingerprints
     filters.push(
-      `[${lastV}]crop=w='iw*(1-0.028*abs(sin(t*0.65)))':h='ih*(1-0.028*abs(sin(t*0.65)))':x='(iw-ow)/2':y='(ih-oh)/2',scale=1080:1920[varm]`
+      `[${lastV}]crop=w='iw/(1.04+0.08*0.5*(1+sin(t*0.55)))':h='ih/(1.04+0.08*0.5*(1+sin(t*0.55)))':x='(iw-ow)/2':y='(ih-oh)/2',scale=1080:1920[varm]`
     );
     lastV = 'varm';
   }
 
-  // 7. Audio Mix: Optional Transformative Speech Mastering + Micro Pitch Shift + -14 LUFS + SFX + Sidechain-Ducked BGM
+  const useAntiCopyrightSpeed = Boolean(tf?.enabled && tf.audioMicroShift);
+  if (useAntiCopyrightSpeed) {
+    filters.push(`[${lastV}]setpts=0.9708*PTS[vspd]`);
+    lastV = 'vspd';
+  }
+
+  // 7. Audio Mix: Profanity Mute + Transformative Pitch/Speed Shift + Speech Clarity + -14 LUFS + SFX + -16dB Ducked BGM
   const voiceChainParts: string[] = [];
-  if (tf?.enabled && tf.audioMicroShift) {
-    voiceChainParts.push('asetrate=44100*1.012', 'aresample=44100', 'atempo=0.988142');
+  if (Array.isArray(params.profanityIntervals) && params.profanityIntervals.length > 0) {
+    for (const iv of params.profanityIntervals.slice(0, 12)) {
+      const s = Math.max(0, Number(iv.startSec));
+      const e = Math.max(s + 0.15, Number(iv.endSec));
+      if (Number.isFinite(s) && Number.isFinite(e)) {
+        voiceChainParts.push(`volume=0:enable='between(t,${s.toFixed(2)},${e.toFixed(2)})'`);
+      }
+    }
+  }
+  if (useAntiCopyrightSpeed) {
+    // 1.025 * 1.005 = 1.030125 ≈ 1 / 0.9708 (matched to video setpts for zero lip-sync drift)
+    voiceChainParts.push('asetrate=44100*1.025', 'aresample=44100', 'atempo=1.005');
   }
   if (tf?.enabled && tf.audioMasterBoost) {
     voiceChainParts.push(
-      'highpass=f=80',
+      'highpass=f=110',
+      'lowpass=f=8000',
       'equalizer=f=220:width_type=q:width=1.2:g=1.2',
       'equalizer=f=3200:width_type=q:width=1.4:g=2.5',
       'acompressor=threshold=-18dB:ratio=3:attack=15:release=120'
@@ -1638,8 +2001,8 @@ export async function renderVerticalShort(params: {
   }
 
   if (bgmInputIdx >= 0) {
-    const pct = Math.max(5, Math.min(35, params.settings.bgmVolumePct ?? 14));
-    const bgmGain = Number((pct / 70).toFixed(3)); // maps 14% -> ~0.20 (-14dB)
+    const pct = Math.max(5, Math.min(35, params.settings.bgmVolumePct ?? 11));
+    const bgmGain = Number((pct / 70).toFixed(3)); // maps 11% -> ~0.157 (-16dB under speech)
     filters.push(`[avoice]asplit=2[av1][avsc]`);
     filters.push(
       `[${bgmInputIdx}:a]volume=${bgmGain}[abgm_raw];[abgm_raw][avsc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=320[abgm_ducked]`

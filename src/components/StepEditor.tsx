@@ -43,8 +43,10 @@ import type {
   VisualMotif,
 } from '../shared/types';
 import {
+  buildProCtaStickerSchedule,
   buildTimelineSegments,
   computeFirstHourDiagnostics,
+  CTA_STICKER_LABELS,
   deriveDefaultEditorCues,
   EDITOR_PRESETS,
   formatTimecode,
@@ -313,21 +315,36 @@ export const StepEditor: React.FC<StepEditorProps> = ({
   };
 
   const addCtaCue = () => {
-    const labels: Record<CtaKind, string> = {
-      subscribe: 'برای نکات بیشتر سابسکرایب کن',
-      like: 'اگر موافقی لایک یادت نره',
-      comment: 'نظرت رو تو کامنت بنویس',
-      share: 'بفرست برای رفیقت',
-    };
     const startSec = Math.max(4, Number((timelineStats.totalOutputSec - 6).toFixed(1)));
     const item: CtaOverlayCue = {
       id: `cta-${Date.now()}`,
       kind: newCtaKind,
-      label: labels[newCtaKind],
+      label: CTA_STICKER_LABELS[newCtaKind],
       startSec,
-      endSec: Number(Math.min(timelineStats.totalOutputSec - 0.5, startSec + 4).toFixed(1)),
+      endSec: Number(Math.min(timelineStats.totalOutputSec - 0.4, startSec + 3.2).toFixed(1)),
     };
     onUpdateCandidate({ ctaOverlays: [...(candidate.ctaOverlays || []), item] });
+  };
+
+  const handleApplyProStickersAndFx = () => {
+    const scheduled = buildProCtaStickerSchedule({
+      durationSec: timelineStats.totalOutputSec,
+      callouts: candidate.callouts,
+      visualCues: candidate.visualCues,
+      pinnedQuestion: candidate.youtubeSeo?.pinnedComment,
+    });
+    onChangeSettings({
+      showCtaOverlays: true,
+      dynamicPunchZoom: true,
+      enableSfx: true,
+      showProgressBar: true,
+      normalizeLufs: true,
+    });
+    onUpdateCandidate({ ctaOverlays: scheduled });
+    setFirstHourOptimizedMsg(
+      `${scheduled.length} استیکر تعاملی (لایک، کامنت پین‌شده، نظر، ارسال، سابسکرایب، زنگوله) بدون همپوشانی + زوم و افکت صوتی فعال شد.`
+    );
+    setTimeout(() => setFirstHourOptimizedMsg(null), 4000);
   };
 
   const removeCtaCue = (id: string) => {
@@ -1398,28 +1415,50 @@ export const StepEditor: React.FC<StepEditorProps> = ({
             </div>
 
             {/* CTA & Extended SFX Quick Bar */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 border-t border-slate-800/70 pt-3">
-              <div className="space-y-2">
-                <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
-                  <Bell className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                  <span>استیکرهای CTA ({(candidate.ctaOverlays || []).length})</span>
-                </div>
-                {(candidate.ctaOverlays || []).map((cta) => (
-                  <div
-                    key={cta.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0B0D12] px-2.5 py-1.5 text-[11px]"
-                  >
-                    <span className="text-slate-200 truncate">{cta.label}</span>
-                    <button
-                      type="button"
-                      onClick={() => removeCtaCue(cta.id)}
-                      aria-label={`حذف CTA ${cta.label}`}
-                      className="text-slate-400 hover:text-rose-400 p-1 shrink-0"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
+            <div className="grid grid-cols-1 gap-3 border-t border-slate-800/70 pt-3">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                    <Bell className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                    <span>استیکرهای تعاملی ایمن ({(candidate.ctaOverlays || []).length} / 6)</span>
                   </div>
-                ))}
+                  <button
+                    type="button"
+                    data-testid="auto-schedule-6-stickers-btn"
+                    onClick={handleApplyProStickersAndFx}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-400/55 bg-amber-500/15 px-3 text-[11px] font-extrabold text-amber-200 hover:bg-amber-500/25 transition-colors"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>چیدمان خودکار ۶ استیکر + زوم و افکت</span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  زمان‌بندی هوشمند داخل ناحیه امن یوتیوب شورتس (بدون همپوشانی با زیرنویس، کال‌اوت و دکمه‌های سمت راست).
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {(candidate.ctaOverlays || []).map((cta) => (
+                    <div
+                      key={cta.id}
+                      data-testid={`cta-sticker-row-${cta.kind}`}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#0B0D12] px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-slate-200 font-semibold truncate">{cta.label}</div>
+                        <div className="text-[10px] font-mono-num text-slate-400">
+                          {formatTimecode(cta.startSec)} تا {formatTimecode(cta.endSec)}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeCtaCue(cta.id)}
+                        aria-label={`حذف CTA ${cta.label}`}
+                        className="text-slate-400 hover:text-rose-400 p-1 shrink-0"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
                 <div className="flex gap-1.5">
                   <select
                     value={newCtaKind}
@@ -1427,10 +1466,12 @@ export const StepEditor: React.FC<StepEditorProps> = ({
                     aria-label="نوع استیکر CTA"
                     className="min-h-[36px] flex-1 rounded-lg border border-slate-700 bg-[#0B0D12] px-2 text-xs text-slate-100"
                   >
-                    <option value="subscribe">سابسکرایب</option>
                     <option value="like">لایک</option>
-                    <option value="comment">کامنت نظرسنجی</option>
-                    <option value="share">ارسال برای دوستان</option>
+                    <option value="pinned_comment">شرکت در کامنت پین‌شده</option>
+                    <option value="comment">کامنت و نظرسنجی</option>
+                    <option value="share">ارسال برای دوستان و آشنایان</option>
+                    <option value="subscribe">سابسکرایب (دنبال کردن)</option>
+                    <option value="bell">فعال کردن زنگوله روی «همه»</option>
                   </select>
                   <button
                     type="button"
@@ -1441,7 +1482,6 @@ export const StepEditor: React.FC<StepEditorProps> = ({
                   </button>
                 </div>
               </div>
-
             </div>
           </section>
 

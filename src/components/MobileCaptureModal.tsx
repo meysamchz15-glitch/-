@@ -21,7 +21,14 @@ import {
   buildYtdlnisIntentUrl,
   normalizeAndExtractBridgeTunnelUrl,
 } from '../utils/clipMath';
-import { getBridgeLatencyGrade } from '../utils/termuxBridge';
+import {
+  LOCAL_TERMUX_BRIDGE_URL,
+  buildNoTunnelRecoveryGuide,
+  getBridgeLatencyGrade,
+  probeTermuxWithAutoFallback,
+  validateTermuxCookiesDirect,
+} from '../utils/termuxBridge';
+import { TermuxRecoveryCard } from './TermuxRecoveryCard';
 
 interface MobileCaptureModalProps {
   open: boolean;
@@ -86,6 +93,98 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
   } | null>(null);
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [copiedLocalOnly, setCopiedLocalOnly] = useState(false);
+  const [cookieInfo, setCookieInfo] = useState<{
+    checked: boolean;
+    hasCookies?: boolean;
+    cookiePath?: string | null;
+    version?: number;
+    localOnlyMode?: boolean;
+    baseUrl?: string | null;
+  }>({ checked: false });
+  const [validatingCookies, setValidatingCookies] = useState(false);
+  const [cookieValidationMsg, setCookieValidationMsg] = useState<{
+    tone: 'ok' | 'warn' | 'err';
+    text: string;
+  } | null>(null);
+
+  const localOnlyCommand = 'NO_TUNNEL=1 bash ~/soheil.sh';
+  const handleCopyLocalOnlyCommand = () => {
+    void navigator.clipboard?.writeText(localOnlyCommand);
+    setCopiedLocalOnly(true);
+    setTimeout(() => setCopiedLocalOnly(false), 1800);
+  };
+
+  const refreshLiveBridgeMetadata = async () => {
+    const probe = await probeTermuxWithAutoFallback({
+      tunnelUrl: bridge.tunnelUrl,
+      localTimeoutMs: 1100,
+      tunnelTimeoutMs: 2500,
+    });
+    const hit =
+      probe.preferredMode === 'local_direct'
+        ? probe.localDirect
+        : probe.preferredMode === 'browser_tunnel'
+          ? probe.browserTunnel
+          : null;
+    if (hit?.reachable) {
+      setCookieInfo({
+        checked: true,
+        hasCookies: hit.hasCookies,
+        cookiePath: hit.cookiePath ?? null,
+        version: hit.version,
+        localOnlyMode: hit.localOnlyMode,
+        baseUrl: hit.baseUrl,
+      });
+    } else {
+      setCookieInfo({
+        checked: true,
+        hasCookies: healthCheck?.hasCookies,
+        version: healthCheck?.version,
+        baseUrl: null,
+      });
+    }
+    return hit?.reachable ? hit.baseUrl : null;
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    void refreshLiveBridgeMetadata();
+  }, [open, bridge.tunnelUrl]);
+
+  const handleValidateCookies = async () => {
+    if (validatingCookies) return;
+    setValidatingCookies(true);
+    setCookieValidationMsg({ tone: 'warn', text: 'در حال تست سلامت cookies.txt با yt-dlp...' });
+    try {
+      const targetBase =
+        cookieInfo.baseUrl || (await refreshLiveBridgeMetadata()) || LOCAL_TERMUX_BRIDGE_URL;
+      const result = await validateTermuxCookiesDirect({
+        baseUrl: targetBase,
+        pairingCode: bridge.pairingCode,
+        youtubeUrl: activeYoutubeUrl || undefined,
+      });
+      if (result.valid) {
+        setCookieInfo((prev) => ({ ...prev, checked: true, hasCookies: true }));
+        setCookieValidationMsg({
+          tone: 'ok',
+          text: `کوکی‌ها سالم و فعال هستند! عنوان تست‌شده: ${result.title || 'YouTube OK'}`,
+        });
+      } else {
+        setCookieValidationMsg({
+          tone: 'err',
+          text: result.reason || 'کوکی‌ها معتبر نیستند یا منقضی شده‌اند.',
+        });
+      }
+    } catch (err) {
+      setCookieValidationMsg({
+        tone: 'err',
+        text: err instanceof Error ? err.message : 'اتصال به پل Termux برای تست کوکی ناموفق بود.',
+      });
+    } finally {
+      setValidatingCookies(false);
+    }
+  };
 
   const serverTunnelUrl = bridge.tunnelUrl || '';
   useEffect(() => {
@@ -536,6 +635,107 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
             </div>
 
             <div className="space-y-3">
+              {/* Zero-Tunnel Local Mode + Cookies Health Card */}
+              <div
+                data-testid="termux-local-only-card"
+                className="rounded-lg border border-sky-500/40 bg-sky-500/10 p-3 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-extrabold text-sky-200">
+                      حالت سریع محلی (بدون کلادفلر - پینگ صفر)
+                    </div>
+                    <div className="text-[10px] text-slate-300">
+                      روی همین گوشی بدون نیاز به تانل، مستقیم به{' '}
+                      <span dir="ltr" className="font-mono-num text-sky-300">127.0.0.1:8787</span> وصل می‌شود
+                      {cookieInfo.version ? ` · نسخه پل v${cookieInfo.version}` : ''}.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="copy-local-only-cmd-btn"
+                    onClick={handleCopyLocalOnlyCommand}
+                    className="inline-flex min-h-[30px] items-center gap-1 rounded bg-sky-400 px-2.5 text-[10px] font-black text-slate-950 hover:bg-sky-300"
+                  >
+                    {copiedLocalOnly ? (
+                      <>
+                        <Check className="h-3 w-3" aria-hidden="true" />
+                        <span>کپی شد</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" aria-hidden="true" />
+                        <span>کپی دستور محلی</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <pre
+                  dir="ltr"
+                  className="rounded border border-sky-500/30 bg-black/60 px-2.5 py-1.5 text-[11px] font-mono-num text-sky-300"
+                >
+                  {localOnlyCommand}
+                </pre>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-sky-500/20 pt-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="text-slate-300 font-semibold">وضعیت cookies.txt:</span>
+                    <span
+                      data-testid="termux-cookies-badge"
+                      className={`font-bold ${
+                        cookieInfo.hasCookies === true || healthCheck?.hasCookies === true
+                          ? 'text-emerald-300'
+                          : cookieInfo.checked && cookieInfo.hasCookies === false
+                            ? 'text-rose-300'
+                            : 'text-slate-400'
+                      }`}
+                    >
+                      {cookieInfo.hasCookies === true || healthCheck?.hasCookies === true
+                        ? `شناسایی شد${cookieInfo.cookiePath ? ` (${cookieInfo.cookiePath})` : ''}`
+                        : cookieInfo.checked && cookieInfo.hasCookies === false
+                          ? 'پیدا نشد (/sdcard/Download/cookies.txt)'
+                          : 'نامشخص (ابتدا بررسی اتصال)'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="validate-cookies-btn"
+                    disabled={validatingCookies || checking || busy}
+                    onClick={() => void handleValidateCookies()}
+                    className="inline-flex min-h-[32px] items-center gap-1.5 rounded border border-emerald-500/50 bg-emerald-500/15 px-2.5 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${validatingCookies ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{validatingCookies ? 'در حال تست...' : 'تست سلامت کوکی‌ها'}</span>
+                  </button>
+                </div>
+
+                {validatingCookies && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900">
+                    <div className="h-full w-2/3 animate-pulse rounded-full bg-emerald-400" />
+                  </div>
+                )}
+
+                {cookieValidationMsg && (
+                  <div
+                    role="status"
+                    data-testid="validate-cookies-feedback"
+                    className={`rounded-md border px-2.5 py-1.5 text-[11px] font-semibold leading-relaxed ${
+                      cookieValidationMsg.tone === 'ok'
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                        : cookieValidationMsg.tone === 'warn'
+                          ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                          : 'border-rose-500/40 bg-rose-500/10 text-rose-300'
+                    }`}
+                  >
+                    {cookieValidationMsg.text}
+                  </div>
+                )}
+              </div>
+
               {/* Quick 2-second restart after Termux was closed */}
               <div
                 data-testid="termux-quick-restart-card"
@@ -745,6 +945,47 @@ export const MobileCaptureModal: React.FC<MobileCaptureModalProps> = ({
                 </button>
               </div>
             </details>
+
+            {/* User-Friendly No-Tunnel Disconnect Recovery Guide */}
+            <TermuxRecoveryCard
+              testId="mobile-notunnel-recovery-guide"
+              guide={buildNoTunnelRecoveryGuide({
+                localDirect:
+                  cookieInfo.checked && cookieInfo.baseUrl === LOCAL_TERMUX_BRIDGE_URL
+                    ? {
+                        reachable: true,
+                        baseUrl: LOCAL_TERMUX_BRIDGE_URL,
+                        latencyMs: healthCheck?.latencyMs ?? 15,
+                        hasCookies: cookieInfo.hasCookies,
+                        version: cookieInfo.version,
+                      }
+                    : online
+                      ? null
+                      : { reachable: false, baseUrl: LOCAL_TERMUX_BRIDGE_URL, latencyMs: 0 },
+                browserTunnel:
+                  cookieInfo.checked && cookieInfo.baseUrl && cookieInfo.baseUrl !== LOCAL_TERMUX_BRIDGE_URL
+                    ? {
+                        reachable: true,
+                        baseUrl: cookieInfo.baseUrl,
+                        latencyMs: healthCheck?.latencyMs ?? 220,
+                        hasCookies: cookieInfo.hasCookies,
+                        version: cookieInfo.version,
+                      }
+                    : null,
+                serverOnline: online,
+                serverTechnicalCode: healthCheck?.technicalCode,
+                lastErrorText:
+                  tunnelErrorMsg ||
+                  (checkFeedback?.tone === 'err' ? checkFeedback.text : null) ||
+                  healthCheck?.error ||
+                  null,
+                hasCookies: cookieInfo.hasCookies ?? healthCheck?.hasCookies,
+                bridgeVersion: cookieInfo.version ?? healthCheck?.version,
+              })}
+              compact
+              testing={checking}
+              onRetryTest={() => void onRefreshStatus()}
+            />
           </section>
         </div>
       </div>

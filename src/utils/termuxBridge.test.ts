@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildClipFilenameFromCandidate,
+  buildNoTunnelRecoveryGuide,
   computeSmartKeyframeTimestamps,
   decodeBase64ToBlob,
   describeCombinedBridgeState,
+  diagnoseTermuxBridgeError,
   extractFetchErrorDetails,
   fetchAudioBlobFromTermuxDirect,
   fetchClipBlobFromTermuxDirect,
@@ -12,6 +14,8 @@ import {
   formatBridgeFetchErrorFa,
   getBridgeLatencyGrade,
   parseYtDlpProgressLine,
+  runTermuxPreflightCheck,
+  shouldRecommendNoTunnel,
 } from './termuxBridge';
 
 test('extractFetchErrorDetails unwraps nested DOMException + undici proxy 502 cause', () => {
@@ -272,4 +276,135 @@ test('decodeBase64ToBlob decodes valid base64 audio bytes', async () => {
   assert.equal(blob.type, 'audio/mpeg');
   assert.equal(await blob.text(), 'ID3_TEST_MP3_PAYLOAD');
 });
+
+test('buildNoTunnelRecoveryGuide maps disconnects, port busy, proxy 502, cookies, and healthy states accurately', () => {
+  const stopped = buildNoTunnelRecoveryGuide({
+    localDirect: { reachable: false, baseUrl: 'http://127.0.0.1:8787', latencyMs: 0 },
+  });
+  assert.equal(stopped.scenario, 'bridge_stopped');
+  assert.ok(stopped.commands.some((c) => c.command.includes('NO_TUNNEL=1')));
+
+  const portBusy = buildNoTunnelRecoveryGuide({
+    localDirect: { reachable: false, baseUrl: 'http://127.0.0.1:8787', latencyMs: 0 },
+    lastErrorText: 'listen EADDRINUSE :::8787',
+  });
+  assert.equal(portBusy.scenario, 'port_busy');
+  assert.equal(portBusy.tone, 'err');
+  assert.ok(portBusy.commands[0].command.includes('pkill -f bridge.mjs'));
+
+  const proxy502 = buildNoTunnelRecoveryGuide({
+    localDirect: { reachable: false, baseUrl: 'http://127.0.0.1:8787', latencyMs: 0 },
+    serverTechnicalCode: 'PROXY_502',
+  });
+  assert.equal(proxy502.scenario, 'tunnel_proxy_blocked');
+  assert.ok(proxy502.titleFa.includes('لازم نیست'));
+
+  const noCookies = buildNoTunnelRecoveryGuide({
+    localDirect: {
+      reachable: true,
+      baseUrl: 'http://127.0.0.1:8787',
+      latencyMs: 12,
+      hasCookies: false,
+      version: 7,
+    },
+  });
+  assert.equal(noCookies.scenario, 'cookies_missing');
+  assert.equal(noCookies.tone, 'warn');
+
+  const healthy = buildNoTunnelRecoveryGuide({
+    localDirect: {
+      reachable: true,
+      baseUrl: 'http://127.0.0.1:8787',
+      latencyMs: 9,
+      hasCookies: true,
+      version: 7,
+    },
+  });
+  assert.equal(healthy.scenario, 'healthy_local');
+  assert.equal(healthy.tone, 'ok');
+
+  assert.equal(diagnoseTermuxBridgeError('EADDRINUSE :::8787').ruleId, 'termux_port_busy');
+  assert.equal(shouldRecommendNoTunnel({ serverTechnicalCode: 'PROXY_502' }), true);
+  assert.equal(shouldRecommendNoTunnel({ latencyMs: 900, hasTunnelUrl: true }), true);
+});
+
+test('runTermuxPreflightCheck catches offline, pairing mismatch 403, missing cookies, and passes healthy v7 bridge', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1. Offline
+    globalThis.fetch = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof fetch;
+    const off = await runTermuxPreflightCheck({ pairingCode: 'ABC' });
+    assert.equal(off.ok, false);
+    assert.equal(off.mode, 'offline');
+    assert.ok(off.errorFa?.includes('NO_TUNNEL=1'));
+
+    // 2. Pairing mismatch (403 on /files)
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/health')) {
+        return new Response(JSON.stringify({ ok: true, version: 7, hasCookies: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'unauthorized' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+    const mismatch = await runTermuxPreflightCheck({ pairingCode: 'OLD' });
+    assert.equal(mismatch.ok, false);
+    assert.equal(mismatch.pairingValid, false);
+    assert.ok(mismatch.errorFa?.includes('کد جفت‌سازی'));
+
+    // 3. Healthy v7 with cookies
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/health')) {
+        return new Response(JSON.stringify({ ok: true, version: 7, hasCookies: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, files: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+    const healthy = await runTermuxPreflightCheck({ pairingCode: 'MATCH' });
+    assert.equal(healthy.ok, true);
+    assert.equal(healthy.mode, 'local_direct');
+    assert.equal(healthy.pairingValid, true);
+    assert.equal(healthy.hasCookies, true);
+    assert.equal(healthy.warnings.length, 0);
+
+    // 4. Missing cookies warning vs hard-fail
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/health')) {
+        return new Response(JSON.stringify({ ok: true, version: 6, hasCookies: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, files: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+    const warnOnly = await runTermuxPreflightCheck({ pairingCode: 'MATCH', requireCookies: false });
+    assert.equal(warnOnly.ok, true);
+    assert.equal(warnOnly.warnings.length, 2);
+
+    const strictCookies = await runTermuxPreflightCheck({ pairingCode: 'MATCH', requireCookies: true });
+    assert.equal(strictCookies.ok, false);
+    assert.equal(strictCookies.hasCookies, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 

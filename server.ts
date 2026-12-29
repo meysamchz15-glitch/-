@@ -55,6 +55,7 @@ import {
   isValidCloudflareTunnelHostname,
   normalizeAndExtractBridgeTunnelUrl,
   parseSafeExternalVideoUrl,
+  parseWebVttToTranscript,
   validateBridgeTunnelUrl,
   type MobileQueueCue,
 } from './src/utils/clipMath';
@@ -71,11 +72,13 @@ import {
   detectSyncSlateEndSec,
   embedCoverArtInMp4,
   extractAndCropClipSegment,
+  extractBestSpeakerFrame,
   extractCompressedAudio,
   extractKeyframesForFraming,
   extractTimelineAudio,
   generateSamplePodcastVideo,
   normalizeUploadedMediaToMp4,
+  prependCoverFrameToMp4,
   probeAudioOnly,
   probeMedia,
   renderReelsCoverPng,
@@ -94,8 +97,10 @@ import {
   analyzeAudioAndKeyframesWithGemini,
   analyzeAudioFileWithGemini,
   analyzeChannelRevenueWithGemini,
+  analyzeTranscriptCaptionsWithGemini,
   analyzeVideoFileWithGemini,
   analyzeYouTubeEpisodeWithGemini,
+  applyClipChatEditWithGemini,
   canonicalizeYouTubeWatchUrl,
   chatWithClipperAssistant,
   detectSubjectFocusXWithGemini,
@@ -105,6 +110,7 @@ import {
   generateClientPitchWithGemini,
   generateCoverDesignWithGemini,
   generateSocialPackWithGemini,
+  generateViralShortsThumbnail,
   pingGeminiHealth,
   resolveYouTubeTitleViaOembed,
 } from './server/geminiService';
@@ -567,8 +573,18 @@ fi
 
 pkill -f "soheil-bridge/bridge.mjs" >/dev/null 2>&1 || true
 pkill -f "127.0.0.1:8787" >/dev/null 2>&1 || true
+sleep 1
+if pgrep -f "soheil-bridge/bridge.mjs" >/dev/null 2>&1; then
+  pkill -9 -f "soheil-bridge/bridge.mjs" >/dev/null 2>&1 || true
+  sleep 1
+fi
 
 command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock || true
+trap 'command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock || true' EXIT
+LOCAL_ONLY_FLAG=""
+if [ "\${NO_TUNNEL:-0}" = "1" ] || [ "\${1:-}" = "--local-only" ]; then
+  LOCAL_ONLY_FLAG="--local-only"
+fi
 if [ ! -d "\$HOME/storage/shared/Download" ] && command -v termux-setup-storage >/dev/null 2>&1; then
   echo ">>> درخواست مجوز ذخیره مستقیم در حافظه گوشی (Download/SoheilShorts)..."
   termux-setup-storage || true
@@ -626,8 +642,11 @@ else:
     print(">>> دانلود ناموفق بود. اگر یوتیوب خطای تایید ربات (کپچا) داد، فایل cookies.txt معتبر را در /sdcard/Download/cookies.txt قرار دهید.")
 PYEOF
 
-echo "Starting Soheil Termux Bridge v6 (Smart Pack + Phone Download/SoheilShorts)..."
-node ~/soheil-bridge/bridge.mjs
+echo "Starting Soheil Termux Bridge v7 (Cookies + Captions + NO_TUNNEL + Smart Pack)..."
+if [ -n "\$LOCAL_ONLY_FLAG" ]; then
+  echo ">>> حالت سریع محلی (بدون کلادفلر - پینگ صفر) فعال شد: http://127.0.0.1:8787"
+fi
+NO_TUNNEL="\${NO_TUNNEL:-0}" node ~/soheil-bridge/bridge.mjs \$LOCAL_ONLY_FLAG
 `;
 }
 
@@ -2919,112 +2938,159 @@ app.post('/api/analyze/moments', async (req, res) => {
       validateYouTubeUrl(youtubeUrl);
       const canonicalYt = canonicalizeYouTubeWatchUrl(youtubeUrl);
       const allowDirectYoutube = req.body?.allowDirectYoutube === true;
+      const useWaterfall = req.body?.waterfall === true || allowDirectYoutube;
 
-      if (!allowDirectYoutube) {
-        // Termux-only mode: NEVER fire direct Gemini/server YouTube requests (avoids bot checks & quota burn)
-        const tunnelUrl = snapshotDb.mobileBridge.tunnelUrl;
-        const termuxHealth = tunnelUrl ? await probeTermuxBridgeHealth(tunnelUrl) : null;
-        if (!tunnelUrl || !termuxHealth?.reachable) {
-          const msg =
-            'ارسال مستقیم لینک یوتیوب غیرفعال است (برای جلوگیری از خطای تایید ربات و سهمیه جمینای). لطفاً فایل اپیزود را از تب «Termux» انتخاب کنید.';
-          log.fail({
-            detail: msg,
-            cause: 'پل Termux از طریق تانل سرور در دسترس نبود و ارسال مستقیم یوتیوب غیرفعال شده است.',
-            suggestion: 'در تب «Termux» روی دکمه «اسکن فایل‌های گوشی» بزنید و اپیزود داخل پوشه outputs را انتخاب کنید.',
-            httpStatus: 422,
-          });
-          res.status(422).json({ error: msg, directDisabled: true });
-          return;
-        }
-        const fallbackAudioPath = resolveSafePath(WORK_DIR, `tmx-audio-${Date.now()}.mp3`);
+      if (useWaterfall) {
         try {
-          logStudioEvent({
-            source: 'termux',
-            level: 'running',
-            stage: 'دریافت صوت از Termux',
-            title: 'استخراج صوت ۳۲kbps از پل Termux گوشی',
-            detail: `درخواست ${tunnelUrl}/audio برای اپیزود ${targetTitle}`,
-            endpoint: '/api/analyze/moments',
-            episodeId: targetEpisodeId,
-          });
-          const audioRes = await fetch(
-            `${tunnelUrl}/audio?url=${encodeURIComponent(canonicalYt)}`,
-            {
-              method: 'GET',
-              redirect: 'manual',
-              headers: { 'x-pairing-code': snapshotDb.mobileBridge.pairingCode },
-              signal: AbortSignal.timeout(130000),
-            }
-          );
-          if (!audioRes.ok || !audioRes.body) {
-            const errTxt = await audioRes.text().catch(() => '');
-            let errMsg = `HTTP ${audioRes.status}`;
-            try {
-              const parsed = JSON.parse(errTxt) as { error?: string };
-              if (parsed.error) errMsg = parsed.error;
-            } catch {}
-            throw new Error(errMsg);
-          }
-          const maxAudioBytes = 55 * 1024 * 1024;
-          const reader = audioRes.body.getReader();
-          const outStream = fs.createWriteStream(fallbackAudioPath);
-          let totalBytes = 0;
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value) {
-                totalBytes += value.byteLength;
-                if (totalBytes > maxAudioBytes) {
-                  await reader.cancel();
-                  throw new Error('حجم صوت دریافتی از ۵۵ مگابایت بیشتر شد.');
-                }
-                outStream.write(Buffer.from(value));
-              }
-            }
-          } finally {
-            outStream.end();
-            await new Promise<void>((resolve) => outStream.on('close', () => resolve()));
-          }
-          const audioProbe = await probeAudioOnly(fallbackAudioPath);
-          const silences = await detectSilences(
-            fallbackAudioPath,
-            Math.min(audioProbe.durationSec, 3600)
-          );
-          candidates = await analyzeAudioFileWithGemini({
-            audioPath: fallbackAudioPath,
+          candidates = await analyzeYouTubeEpisodeWithGemini({
+            youtubeUrl: canonicalYt,
             episodeId: targetEpisodeId,
             episodeTitle: targetTitle,
-            durationSec: audioProbe.durationSec,
-            silences,
             tuning,
             clippedHistory: snapshotDb.clippedHistory,
             portfolioEntries: snapshotDb.portfolio,
             portfolioSummary,
           });
-        } catch (tmxErr) {
-          const tmxMsg = tmxErr instanceof Error ? tmxErr.message : 'خطای صوتی Termux';
+        } catch (directErr) {
+          if (allowDirectYoutube && req.body?.waterfall !== true) {
+            throw directErr;
+          }
+          console.warn('Direct Gemini YouTube analysis failed in waterfall, trying Termux captions/audio:', directErr);
+        }
+      }
+
+      if (candidates.length === 0) {
+        // Waterfall Step 2: Termux /captions (zero-download <2s) -> Step 3: Termux /audio (32kbps mono MP3)
+        const tunnelUrl = snapshotDb.mobileBridge.tunnelUrl;
+        const termuxHealth = tunnelUrl ? await probeTermuxBridgeHealth(tunnelUrl) : null;
+        if (!tunnelUrl || !termuxHealth?.reachable) {
+          const msg =
+            'ارسال مستقیم لینک یوتیوب ناموفق بود و پل Termux از طریق تانل سرور در دسترس نیست. لطفاً فایل اپیزود را از تب «Termux» انتخاب کنید یا روی گوشی دکمه «شکار سبک» را بزنید.';
           log.fail({
-            detail: tmxMsg,
-            cause: 'دریافت صوت از یوتیوب در Termux ناموفق بود (معمولاً به خاطر تایید ربات/کپچای یوتیوب).',
-            suggestion: 'فایل اپیزود را از تب «فایل‌های Termux» انتخاب کنید تا بدون کپچا و بدون نیاز به دانلود مجدد تحلیل و برش شود.',
+            detail: msg,
+            cause: 'پل Termux از طریق تانل سرور در دسترس نبود.',
+            suggestion: 'روی گوشی با حالت سریع محلی (NO_TUNNEL=1 bash ~/soheil.sh) به 127.0.0.1:8787 متصل شوید.',
             httpStatus: 422,
           });
-          res.status(422).json({ error: tmxMsg, directDisabled: true });
+          res.status(422).json({ error: msg, directDisabled: true });
           return;
-        } finally {
-          fs.rmSync(fallbackAudioPath, { force: true });
         }
-      } else {
-        candidates = await analyzeYouTubeEpisodeWithGemini({
-          youtubeUrl: canonicalYt,
-          episodeId: targetEpisodeId,
-          episodeTitle: targetTitle,
-          tuning,
-          clippedHistory: snapshotDb.clippedHistory,
-          portfolioEntries: snapshotDb.portfolio,
-          portfolioSummary,
-        });
+        try {
+          const capRes = await fetch(
+            `${tunnelUrl}/captions?url=${encodeURIComponent(canonicalYt)}`,
+            {
+              method: 'GET',
+              redirect: 'manual',
+              headers: { 'x-pairing-code': snapshotDb.mobileBridge.pairingCode },
+              signal: AbortSignal.timeout(40000),
+            }
+          );
+          if (capRes.ok) {
+            const capData = (await capRes.json().catch(() => null)) as {
+              ok?: boolean;
+              text?: string;
+              vtt?: string;
+            } | null;
+            const transcriptText =
+              capData?.text?.trim() ||
+              (capData?.vtt ? parseWebVttToTranscript(capData.vtt).fullText : '');
+            if (capData?.ok && transcriptText.length >= 60) {
+              candidates = await analyzeTranscriptCaptionsWithGemini({
+                transcriptText,
+                episodeId: targetEpisodeId,
+                episodeTitle: targetTitle,
+                tuning,
+                clippedHistory: snapshotDb.clippedHistory,
+                portfolioEntries: snapshotDb.portfolio,
+                portfolioSummary,
+              });
+            }
+          }
+        } catch (capErr) {
+          console.warn('Termux /captions step skipped, falling back to /audio:', capErr);
+        }
+
+        if (candidates.length === 0) {
+          const fallbackAudioPath = resolveSafePath(WORK_DIR, `tmx-audio-${Date.now()}.mp3`);
+          try {
+            logStudioEvent({
+              source: 'termux',
+              level: 'running',
+              stage: 'دریافت صوت از Termux',
+              title: 'استخراج صوت ۳۲kbps از پل Termux گوشی',
+              detail: `درخواست ${tunnelUrl}/audio برای اپیزود ${targetTitle}`,
+              endpoint: '/api/analyze/moments',
+              episodeId: targetEpisodeId,
+            });
+            const audioRes = await fetch(
+              `${tunnelUrl}/audio?url=${encodeURIComponent(canonicalYt)}`,
+              {
+                method: 'GET',
+                redirect: 'manual',
+                headers: { 'x-pairing-code': snapshotDb.mobileBridge.pairingCode },
+                signal: AbortSignal.timeout(130000),
+              }
+            );
+            if (!audioRes.ok || !audioRes.body) {
+              const errTxt = await audioRes.text().catch(() => '');
+              let errMsg = `HTTP ${audioRes.status}`;
+              try {
+                const parsed = JSON.parse(errTxt) as { error?: string };
+                if (parsed.error) errMsg = parsed.error;
+              } catch {}
+              throw new Error(errMsg);
+            }
+            const maxAudioBytes = 55 * 1024 * 1024;
+            const reader = audioRes.body.getReader();
+            const outStream = fs.createWriteStream(fallbackAudioPath);
+            let totalBytes = 0;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                  totalBytes += value.byteLength;
+                  if (totalBytes > maxAudioBytes) {
+                    await reader.cancel();
+                    throw new Error('حجم صوت دریافتی از ۵۵ مگابایت بیشتر شد.');
+                  }
+                  outStream.write(Buffer.from(value));
+                }
+              }
+            } finally {
+              outStream.end();
+              await new Promise<void>((resolve) => outStream.on('close', () => resolve()));
+            }
+            const audioProbe = await probeAudioOnly(fallbackAudioPath);
+            const silences = await detectSilences(
+              fallbackAudioPath,
+              Math.min(audioProbe.durationSec, 3600)
+            );
+            candidates = await analyzeAudioFileWithGemini({
+              audioPath: fallbackAudioPath,
+              episodeId: targetEpisodeId,
+              episodeTitle: targetTitle,
+              durationSec: audioProbe.durationSec,
+              silences,
+              tuning,
+              clippedHistory: snapshotDb.clippedHistory,
+              portfolioEntries: snapshotDb.portfolio,
+              portfolioSummary,
+            });
+          } catch (tmxErr) {
+            const tmxMsg = tmxErr instanceof Error ? tmxErr.message : 'خطای صوتی Termux';
+            log.fail({
+              detail: tmxMsg,
+              cause: 'دریافت صوت از یوتیوب در Termux ناموفق بود (معمولاً به خاطر تایید ربات/کپچای یوتیوب).',
+              suggestion: 'کوکی‌ها را در تنظیمات Termux بررسی کنید یا فایل اپیزود را از تب «فایل‌های Termux» انتخاب کنید.',
+              httpStatus: 422,
+            });
+            res.status(422).json({ error: tmxMsg, directDisabled: true });
+            return;
+          } finally {
+            fs.rmSync(fallbackAudioPath, { force: true });
+          }
+        }
       }
     } else {
       res.status(400).json({ error: 'لطفاً یک فایل از حافظه Termux یا فایل MP4 انتخاب کنید.' });
@@ -3267,6 +3333,72 @@ app.post('/api/analyze/moments-smart-pack', express.json({ limit: '45mb' }), asy
     res.status(500).json({ error: msg });
   } finally {
     fs.rmSync(tempAudioPath, { force: true });
+  }
+});
+
+app.post('/api/analyze/moments-captions', async (req, res) => {
+  const { youtubeUrl, episodeId, episodeTitle, transcriptText, vttText, durationSec, tuning } =
+    req.body as {
+      youtubeUrl?: string;
+      episodeId?: string;
+      episodeTitle?: string;
+      transcriptText?: string;
+      vttText?: string;
+      durationSec?: number;
+      tuning?: PromptTuningConfig;
+    };
+
+  const parsedText =
+    transcriptText?.trim() || (vttText ? parseWebVttToTranscript(vttText).fullText : '');
+  if (!parsedText || parsedText.length < 40) {
+    res.status(400).json({ error: 'متن زیرنویس برای تحلیل کافی نیست یا خالی است.' });
+    return;
+  }
+
+  const targetEpisodeId =
+    (youtubeUrl ? extractYouTubeVideoId(youtubeUrl) : null) ||
+    episodeId ||
+    `cap-${Date.now()}`;
+  const targetTitle = episodeTitle?.trim() || 'اپیزود یوتیوب (شکار سریع از زیرنویس)';
+  const log = beginTimedServerLog({
+    source: 'gemini',
+    stage: 'شکار سریع از زیرنویس (۰ دانلود)',
+    title: 'تحلیل فوق‌سریع زیرنویس اپیزود',
+    detail: `طول متن: ${parsedText.length.toLocaleString('en-US')} کاراکتر`,
+    endpoint: '/api/analyze/moments-captions',
+    episodeId: targetEpisodeId,
+  });
+
+  try {
+    const snapshotDb = readDb();
+    const portfolioSummary = computePortfolioAnalytics(snapshotDb.portfolio);
+    const candidates = await analyzeTranscriptCaptionsWithGemini({
+      transcriptText: parsedText,
+      episodeId: targetEpisodeId,
+      episodeTitle: targetTitle,
+      durationSec: Number.isFinite(Number(durationSec)) && Number(durationSec) > 0 ? Number(durationSec) : undefined,
+      tuning,
+      clippedHistory: snapshotDb.clippedHistory,
+      portfolioEntries: snapshotDb.portfolio,
+      portfolioSummary,
+    });
+    updateDb((db) => {
+      db.candidatesByEpisode[targetEpisodeId] = candidates;
+    });
+    log.succeed({
+      detail: `${candidates.length} لحظه وایرال بدون دانلود فایل (زیر ২ ثانیه) شکار شد.`,
+      httpStatus: 200,
+    });
+    res.json({
+      ok: true,
+      episodeId: targetEpisodeId,
+      episodeTitle: targetTitle,
+      candidates,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'تحلیل زیرنویس ناموفق بود.';
+    log.fail({ detail: msg, httpStatus: 500 });
+    res.status(500).json({ error: msg });
   }
 });
 
@@ -3759,6 +3891,7 @@ interface RenderJobSpec {
   visualCues?: VisualCue[];
   ctaOverlays?: CtaOverlayCue[];
   sfxCues?: SfxCue[];
+  profanityIntervals?: Array<{ startSec: number; endSec: number; word?: string }>;
 }
 
 async function executeRenderJob(spec: RenderJobSpec): Promise<void> {
@@ -3804,6 +3937,7 @@ async function executeRenderJob(spec: RenderJobSpec): Promise<void> {
       visualCues: spec.visualCues,
       ctaOverlays: spec.ctaOverlays,
       sfxCues: spec.sfxCues,
+      profanityIntervals: spec.profanityIntervals,
       onProgress: (progress, message) => {
         updateJob({ status: 'rendering', progress, message });
       },
@@ -3816,6 +3950,11 @@ async function executeRenderJob(spec: RenderJobSpec): Promise<void> {
       watermarkHandle: spec.settings.watermarkHandle,
       outPath: coverPath,
     });
+
+    if (spec.settings.prependCoverFrame02s) {
+      updateJob({ progress: 86, message: 'در حال تزریق فریم کاور ۰.۲ ثانیه‌ای در ابتدای ویدیو...' });
+      await prependCoverFrameToMp4(outputPath, coverPath, 0.2);
+    }
 
     await embedCoverArtInMp4(outputPath, coverPath);
 
@@ -3842,6 +3981,7 @@ async function executeRenderJob(spec: RenderJobSpec): Promise<void> {
           visualCues: spec.visualCues,
           ctaOverlays: spec.ctaOverlays,
           sfxCues: spec.sfxCues,
+          profanityIntervals: spec.profanityIntervals,
         });
         abOutputUrl = `/api/exports/${abFilename}`;
       } finally {
@@ -3917,6 +4057,7 @@ app.post('/api/render', async (req, res) => {
     visualCues,
     ctaOverlays,
     sfxCues,
+    profanityIntervals,
   } = req.body as {
     sourceId: string;
     clipId: string;
@@ -3931,6 +4072,7 @@ app.post('/api/render', async (req, res) => {
     visualCues?: VisualCue[];
     ctaOverlays?: CtaOverlayCue[];
     sfxCues?: SfxCue[];
+    profanityIntervals?: Array<{ startSec: number; endSec: number; word?: string }>;
   };
 
   const db = readDb();
@@ -3980,6 +4122,7 @@ app.post('/api/render', async (req, res) => {
     visualCues,
     ctaOverlays,
     sfxCues,
+    profanityIntervals,
   });
   pumpRenderQueue();
 });
@@ -4001,6 +4144,7 @@ app.post('/api/render/batch', (req, res) => {
       visualCues?: VisualCue[];
       ctaOverlays?: CtaOverlayCue[];
       sfxCues?: SfxCue[];
+      profanityIntervals?: ClipCandidate['profanityIntervals'];
     }>;
   };
 
@@ -4056,6 +4200,7 @@ app.post('/api/render/batch', (req, res) => {
       visualCues: item.visualCues,
       ctaOverlays: item.ctaOverlays,
       sfxCues: item.sfxCues,
+      profanityIntervals: Array.isArray(item.profanityIntervals) ? item.profanityIntervals : undefined,
     });
   }
 
@@ -4159,6 +4304,220 @@ app.post('/api/cover/ai-layers', async (req, res) => {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'تولید طرح کاور با جیمینای انجام نشد.',
     });
+  }
+});
+
+app.post('/api/cover/ai-thumbnail', async (req, res) => {
+  const {
+    sourceId,
+    startSec,
+    endSec,
+    hookTitleFa,
+    hookTitleAltFa,
+    clipTopic,
+    subBadge,
+    watermarkHandle,
+    variant,
+    customIdea,
+    generatePair,
+  } = req.body as {
+    sourceId?: string;
+    startSec?: number;
+    endSec?: number;
+    hookTitleFa: string;
+    hookTitleAltFa?: string;
+    clipTopic?: string;
+    subBadge?: string;
+    watermarkHandle?: string;
+    variant?: 'A' | 'B';
+    customIdea?: string;
+    generatePair?: boolean;
+  };
+
+  if (!hookTitleFa?.trim()) {
+    res.status(400).json({ error: 'تیتر فارسی تامبنیل الزامی است.' });
+    return;
+  }
+
+  const stamp = Date.now();
+  const speakerFramePath = resolveSafePath(WORK_DIR, `speaker_frame_${stamp}.jpg`);
+  const safeVariant: 'A' | 'B' = variant === 'B' ? 'B' : 'A';
+  const safeTitleA = hookTitleFa.trim();
+  const safeTitleB =
+    hookTitleAltFa?.trim() ||
+    (safeTitleA.length <= 28 ? `چرا ${safeTitleA}؟` : `${safeTitleA} (حقیقت تلخ)`);
+  const safeTopic = clipTopic?.trim() || 'Persian finance, wealth, and business strategy';
+  const safeBadge = subBadge?.trim() || 'سهیل اقتصادی · وایرال';
+  const safeHandle = watermarkHandle?.trim() || '@soheil_eghtesadi';
+  const safeIdea = typeof customIdea === 'string' ? customIdea.trim().slice(0, 320) : undefined;
+
+  try {
+    const db = readDb();
+    const source = sourceId ? db.sources[sourceId] : undefined;
+    const sourcePath = source ? resolveSafePath(UPLOADS_DIR, source.filename) : undefined;
+
+    let speakerFrameTimeSec = 0;
+    const hasLocalFrame = Boolean(sourcePath && fs.existsSync(sourcePath));
+
+    if (hasLocalFrame && sourcePath) {
+      const extracted = await extractBestSpeakerFrame(
+        sourcePath,
+        speakerFramePath,
+        typeof startSec === 'number' ? startSec : undefined,
+        typeof endSec === 'number' ? endSec : undefined
+      );
+      speakerFrameTimeSec = extracted.timeSec;
+    }
+
+    if (generatePair) {
+      const outFileA = `ai-thumb-${stamp}-A.png`;
+      const outFileB = `ai-thumb-${stamp}-B.png`;
+      const outPathA = resolveSafePath(EXPORTS_DIR, outFileA);
+      const outPathB = resolveSafePath(EXPORTS_DIR, outFileB);
+
+      if (!hasLocalFrame) {
+        await Promise.all([
+          renderReelsCoverPng({
+            sampleTimeSec: 0,
+            hookHeadline: safeTitleA,
+            subBadge: safeBadge,
+            watermarkHandle: safeHandle,
+            template: 'studio_dark',
+            outPath: outPathA,
+          }),
+          renderReelsCoverPng({
+            sampleTimeSec: 0,
+            hookHeadline: safeTitleB,
+            subBadge: 'پیشنهاد دوم · تست CTR',
+            watermarkHandle: safeHandle,
+            template: 'shock_amber',
+            outPath: outPathB,
+          }),
+        ]);
+        res.json({
+          thumbnailUrl: `/api/exports/${outFileA}`,
+          usedAi: false,
+          modelUsed: 'silhouette-fallback',
+          speakerFrameTimeSec: 0,
+          variantA: {
+            variant: 'A',
+            title: safeTitleA,
+            thumbnailUrl: `/api/exports/${outFileA}`,
+            usedAi: false,
+            modelUsed: 'silhouette-fallback',
+          },
+          variantB: {
+            variant: 'B',
+            title: safeTitleB,
+            thumbnailUrl: `/api/exports/${outFileB}`,
+            usedAi: false,
+            modelUsed: 'silhouette-fallback',
+          },
+          warning: 'فایل ویدیویی محلی برای استخراج چهره گوینده موجود نبود؛ ۲ طرح استودیویی A/B آماده شد.',
+        });
+        return;
+      }
+
+      const [resA, resB] = await Promise.all([
+        generateViralShortsThumbnail(
+          speakerFramePath,
+          safeTopic,
+          safeTitleA,
+          outPathA,
+          safeBadge,
+          safeHandle,
+          { variant: 'A', customIdea: safeIdea }
+        ),
+        generateViralShortsThumbnail(
+          speakerFramePath,
+          safeTopic,
+          safeTitleB,
+          outPathB,
+          'تست کلیک B',
+          safeHandle,
+          { variant: 'B', customIdea: safeIdea }
+        ),
+      ]);
+
+      res.json({
+        thumbnailUrl: `/api/exports/${outFileA}`,
+        prompt: resA.prompt,
+        usedAi: resA.usedAi || resB.usedAi,
+        modelUsed: resA.usedAi ? resA.modelUsed : resB.modelUsed,
+        speakerFrameTimeSec,
+        variantA: {
+          variant: 'A',
+          title: safeTitleA,
+          thumbnailUrl: `/api/exports/${outFileA}`,
+          usedAi: resA.usedAi,
+          modelUsed: resA.modelUsed,
+          prompt: resA.prompt,
+        },
+        variantB: {
+          variant: 'B',
+          title: safeTitleB,
+          thumbnailUrl: `/api/exports/${outFileB}`,
+          usedAi: resB.usedAi,
+          modelUsed: resB.modelUsed,
+          prompt: resB.prompt,
+        },
+        warning: resA.warning || resB.warning,
+      });
+      return;
+    }
+
+    const outFilename = `ai-thumb-${stamp}-${safeVariant}.png`;
+    const outPath = resolveSafePath(EXPORTS_DIR, outFilename);
+    const chosenTitle = safeVariant === 'B' ? safeTitleB : safeTitleA;
+
+    if (!hasLocalFrame) {
+      await renderReelsCoverPng({
+        sampleTimeSec: 0,
+        hookHeadline: chosenTitle,
+        subBadge: safeVariant === 'B' ? 'تست کلیک B' : safeBadge,
+        watermarkHandle: safeHandle,
+        template: safeVariant === 'B' ? 'shock_amber' : 'studio_dark',
+        outPath,
+      });
+      res.json({
+        thumbnailUrl: `/api/exports/${outFilename}`,
+        variant: safeVariant,
+        title: chosenTitle,
+        prompt: 'No local video frame available yet — upload or fetch a clip first for real-face Nano Banana enhancement.',
+        usedAi: false,
+        modelUsed: 'silhouette-fallback',
+        speakerFrameTimeSec: 0,
+        warning: 'فایل ویدیویی محلی برای استخراج چهره گوینده موجود نبود؛ ابتدا ویدیو را آپلود یا از Termux دریافت کنید.',
+      });
+      return;
+    }
+
+    const result = await generateViralShortsThumbnail(
+      speakerFramePath,
+      safeTopic,
+      chosenTitle,
+      outPath,
+      safeVariant === 'B' ? 'تست کلیک B' : subBadge?.trim(),
+      safeHandle,
+      { variant: safeVariant, customIdea: safeIdea }
+    );
+
+    res.json({
+      thumbnailUrl: `/api/exports/${outFilename}`,
+      variant: safeVariant,
+      title: chosenTitle,
+      prompt: result.prompt,
+      usedAi: result.usedAi,
+      modelUsed: result.modelUsed,
+      speakerFrameTimeSec,
+      warning: result.warning,
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'تولید تامبنیل هوش مصنوعی ناموفق بود.',
+    });
+  } finally {
+    fs.rmSync(speakerFramePath, { force: true });
   }
 });
 
@@ -4583,6 +4942,65 @@ app.post('/api/diagnostics/scan', async (_req, res) => {
   }
 });
 
+app.get('/api/chat/history', (_req, res) => {
+  const db = readDb();
+  res.json({ messages: Array.isArray(db.chatHistory) ? db.chatHistory : [] });
+});
+
+app.put('/api/chat/history', (req, res) => {
+  const incoming = (req.body as { messages?: ChatMessage[] })?.messages;
+  if (!Array.isArray(incoming)) {
+    res.status(400).json({ error: 'فرمت تاریخچه گفتگو معتبر نیست.' });
+    return;
+  }
+  const safeList = incoming
+    .filter((m) => m && typeof m.id === 'string' && typeof m.text === 'string' && (m.role === 'user' || m.role === 'assistant'))
+    .slice(-120);
+  updateDb((db) => {
+    db.chatHistory = safeList;
+  });
+  res.json({ ok: true, count: safeList.length });
+});
+
+app.delete('/api/chat/history', (_req, res) => {
+  updateDb((db) => {
+    db.chatHistory = [];
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/clip/chat-edit', async (req, res) => {
+  const { instruction, currentTimeSec, hookHeadline, startSec, endSec, subtitles } = req.body as {
+    instruction?: string;
+    currentTimeSec?: number;
+    hookHeadline?: string;
+    startSec?: number;
+    endSec?: number;
+    subtitles?: SubtitleSegment[];
+  };
+
+  if (!instruction || !instruction.trim()) {
+    res.status(400).json({ error: 'لطفاً دستور ویرایش را بنویسید.' });
+    return;
+  }
+
+  try {
+    const patch = await applyClipChatEditWithGemini({
+      instruction: instruction.trim(),
+      currentTimeSec: Number(currentTimeSec || 0),
+      hookHeadline: String(hookHeadline || '').trim(),
+      startSec: Number(startSec || 0),
+      endSec: Number(endSec || 35),
+      subtitles: Array.isArray(subtitles) ? subtitles : [],
+    });
+    res.json({ edit: patch });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? formatGeminiErrorFa(err.message) : 'اجرای دستور ویرایش ناموفق بود.',
+    });
+  }
+});
+
 app.post('/api/chat', async (req, res) => {
   const { messages, contextSummary, attachedLogs } = req.body as {
     messages: ChatMessage[];
@@ -4616,11 +5034,23 @@ app.post('/api/chat', async (req, res) => {
         };
       },
     });
+    const assistantMsg: ChatMessage = {
+      id: `a-${Date.now()}`,
+      role: 'assistant',
+      text: result.reply,
+      timestamp: new Date().toISOString(),
+      repairActions: Array.isArray(result.repairActions) ? result.repairActions : undefined,
+      escalationReport:
+        typeof result.escalationReport === 'string' ? result.escalationReport : undefined,
+    };
+    updateDb((db) => {
+      db.chatHistory = [...messages, assistantMsg].slice(-120);
+    });
     log.succeed({
-      detail: `پاسخ تولید شد${result.usedTools.length ? ` (ابزارهای اجراشده: ${result.usedTools.join('، ')})` : ''}.`,
+      detail: `پاسخ تولید شد و در حافظه دائمی ذخیره شد${result.usedTools.length ? ` (ابزارهای اجراشده: ${result.usedTools.join('، ')})` : ''}.`,
       httpStatus: 200,
     });
-    res.json(result);
+    res.json({ ...result, savedMessageId: assistantMsg.id });
   } catch (err) {
     const msg = formatGeminiErrorFa(err);
     log.fail({

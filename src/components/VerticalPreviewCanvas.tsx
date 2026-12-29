@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bell,
+  BellRing,
   Brain,
   Clock,
   Coins,
@@ -10,6 +11,7 @@ import {
   GraduationCap,
   MessageCircle,
   Pause,
+  Pin,
   Play,
   RotateCcw,
   Share2,
@@ -72,8 +74,62 @@ function renderVisualMotifIcon(motif: VisualMotif) {
   }
 }
 
+function getCtaStickerStyle(kind: CtaKind): {
+  border: string;
+  bg: string;
+  badge: string;
+  text: string;
+  tag?: string;
+} {
+  switch (kind) {
+    case 'like':
+      return {
+        border: 'border-amber-400',
+        bg: 'bg-[#0C101A]/95',
+        badge: 'bg-amber-400 text-slate-950',
+        text: 'text-amber-50',
+      };
+    case 'comment':
+      return {
+        border: 'border-sky-400',
+        bg: 'bg-[#0C101A]/95',
+        badge: 'bg-sky-400 text-slate-950',
+        text: 'text-sky-50',
+      };
+    case 'share':
+      return {
+        border: 'border-emerald-400',
+        bg: 'bg-[#0C101A]/95',
+        badge: 'bg-emerald-400 text-slate-950',
+        text: 'text-emerald-50',
+      };
+    case 'bell':
+      return {
+        border: 'border-yellow-400',
+        bg: 'bg-[#0C101A]/95',
+        badge: 'bg-yellow-400 text-slate-950',
+        text: 'text-yellow-50',
+        tag: 'همه',
+      };
+    case 'pinned_comment':
+      return {
+        border: 'border-purple-400',
+        bg: 'bg-[#0C101A]/95',
+        badge: 'bg-purple-500 text-white',
+        text: 'text-purple-50',
+      };
+    default:
+      return {
+        border: 'border-rose-500',
+        bg: 'bg-[#0C101A]/95',
+        badge: 'bg-rose-500 text-white',
+        text: 'text-white',
+      };
+  }
+}
+
 function renderCtaIcon(kind: CtaKind) {
-  const cls = 'h-3.5 w-3.5 text-slate-950 shrink-0';
+  const cls = 'h-3.5 w-3.5 shrink-0';
   switch (kind) {
     case 'like':
       return <ThumbsUp className={cls} aria-hidden="true" />;
@@ -81,8 +137,12 @@ function renderCtaIcon(kind: CtaKind) {
       return <MessageCircle className={cls} aria-hidden="true" />;
     case 'share':
       return <Share2 className={cls} aria-hidden="true" />;
+    case 'bell':
+      return <BellRing className={cls} aria-hidden="true" />;
+    case 'pinned_comment':
+      return <Pin className={cls} aria-hidden="true" />;
     default:
-      return <Bell className={cls} aria-hidden="true" />;
+      return <Play className={`${cls} fill-current`} aria-hidden="true" />;
   }
 }
 
@@ -347,10 +407,17 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
 
   const highlightTextClass =
     settings.captionPalette === 'cyan_punch'
-      ? 'text-sky-400'
+      ? 'text-[#04101C] bg-sky-400 shadow-[0_6px_18px_rgba(56,189,248,0.58)] ring-2 ring-sky-200/75'
       : settings.captionPalette === 'pure_contrast'
-        ? 'text-white underline decoration-amber-400 decoration-2 underline-offset-4'
-        : 'text-amber-400';
+        ? 'text-zinc-950 bg-white shadow-[0_6px_18px_rgba(255,255,255,0.48)] ring-2 ring-amber-400'
+        : 'text-zinc-950 bg-gradient-to-b from-yellow-300 to-amber-400 shadow-[0_6px_20px_rgba(250,204,21,0.55)] ring-2 ring-black/80';
+
+  const highlightUnderlineColor =
+    settings.captionPalette === 'cyan_punch'
+      ? 'text-sky-300 drop-shadow-[0_0_12px_rgba(56,189,248,0.65)]'
+      : settings.captionPalette === 'pure_contrast'
+        ? 'text-yellow-300 underline decoration-amber-400 decoration-2 underline-offset-4'
+        : 'text-yellow-300 drop-shadow-[0_0_12px_rgba(250,204,21,0.65)]';
 
   const progressPct = Math.min(100, Math.max(0, (relTime / safeDuration) * 100));
 
@@ -580,20 +647,32 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
             </div>
           )}
 
-          {/* Engagement CTA Animated Badge cleanly above subtitles */}
-          {activeCtaCue && (
-            <div
-              data-testid="live-preview-cta-overlay"
-              className="absolute left-3 right-14 bottom-[174px] z-10 flex justify-start pointer-events-none"
-            >
-              <div className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/70 bg-amber-400 px-2.5 py-1 shadow-xl">
-                {renderCtaIcon(activeCtaCue.kind)}
-                <span className="text-[10px] font-black text-slate-950 truncate max-w-[195px]">
-                  {activeCtaCue.label}
-                </span>
+          {/* Engagement CTA Animated Sticker cleanly above subtitles & clear of right rail */}
+          {activeCtaCue && (() => {
+            const st = getCtaStickerStyle(activeCtaCue.kind);
+            return (
+              <div
+                data-testid="live-preview-cta-overlay"
+                className="absolute left-3 right-14 bottom-[176px] z-10 flex justify-start pointer-events-none"
+              >
+                <div
+                  className={`inline-flex items-center gap-1.5 rounded-xl border-2 px-2 py-1 shadow-2xl backdrop-blur-sm ${st.border} ${st.bg}`}
+                >
+                  <span className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${st.badge}`}>
+                    {renderCtaIcon(activeCtaCue.kind)}
+                  </span>
+                  <span className={`text-[10px] font-black leading-tight truncate max-w-[165px] ${st.text}`}>
+                    {activeCtaCue.label}
+                  </span>
+                  {st.tag && (
+                    <span className="rounded bg-yellow-400 px-1 py-0.5 text-[8px] font-black text-slate-950 shrink-0">
+                      {st.tag}
+                    </span>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Kinetic Persian Subtitle Overlay strictly inside Safe Zone */}
           <div className="absolute left-3 right-14 bottom-24 z-10 flex min-h-[72px] items-center justify-center text-center pointer-events-none">
@@ -614,28 +693,37 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
                     data-testid="live-preview-subtitle"
                     className={`${
                       isKineticBold ? 'text-lg sm:text-xl' : 'text-base sm:text-lg'
-                    } font-black leading-snug tracking-normal drop-shadow-[0_3px_6px_rgba(0,0,0,0.95)]`}
-                    style={{
-                      WebkitTextStroke: isGoldBox ? '0px transparent' : '0.6px #000',
-                    }}
+                    } font-black leading-[1.6] tracking-normal`}
                   >
                     {activeSubtitle.words.map((w, idx) => {
                       const isCurrentWord =
                         relTime >= w.startSec && relTime <= w.endSec;
+                      const isSpoken = relTime > w.endSec;
                       return (
                         <span
-                          key={`${activeSubtitle.id}-${idx}`}
-                          className={`inline-block mx-0.5 transition-all duration-100 ${
+                          key={`${activeSubtitle.id}-${idx}-${isCurrentWord ? 'active' : 'idle'}`}
+                          className={`inline-block mx-[3px] px-1 rounded-md align-middle ${
                             isCurrentWord
-                              ? `${highlightTextClass} ${
-                                  isKineticBold
-                                    ? 'scale-125 -translate-y-0.5 drop-shadow-[0_4px_10px_rgba(245,166,35,0.45)]'
-                                    : isWordPop
-                                      ? 'scale-115 -translate-y-0.5'
-                                      : 'scale-105'
-                                }`
-                              : 'text-white'
+                              ? isGoldBox
+                                ? `${highlightUnderlineColor} ${
+                                    isKineticBold ? 'caption-word-kinetic' : 'caption-word-pop'
+                                  } caption-word-base`
+                                : `${highlightTextClass} ${
+                                    isKineticBold
+                                      ? 'caption-word-kinetic'
+                                      : isWordPop
+                                        ? 'caption-word-pop'
+                                        : 'scale-105'
+                                  } py-0.5 px-1.5`
+                              : isSpoken
+                                ? 'text-white/95 caption-word-base'
+                                : 'text-white/75 caption-word-base'
                           }`}
+                          style={
+                            isCurrentWord && !isGoldBox
+                              ? { WebkitTextStroke: '0px transparent', textShadow: 'none' }
+                              : undefined
+                          }
                         >
                           {w.word}
                         </span>
@@ -660,15 +748,22 @@ export const VerticalPreviewCanvas: React.FC<VerticalPreviewCanvasProps> = ({
           {/* YouTube Shorts Safe-Zone Visual Overlay Guide */}
           {showSafeZone && (
             <div aria-hidden="true" className="absolute inset-0 z-20 pointer-events-none">
-              <div className="absolute right-2 bottom-16 flex flex-col items-center gap-2.5 opacity-60">
-                {['لایک', 'نظر', 'ارسال', 'ریمیکس'].map((lbl) => (
+              {/* Safe frame boundary */}
+              <div className="absolute left-2.5 right-12 top-12 bottom-16 rounded-lg border border-dashed border-emerald-400/45" />
+              <span className="absolute left-3.5 top-13 rounded bg-emerald-950/80 px-1.5 py-0.5 text-[8px] font-bold text-emerald-300 border border-emerald-400/35">
+                ناحیه امن استیکر و زیرنویس
+              </span>
+              {/* Right Shorts action rail danger zone */}
+              <div className="absolute right-1.5 bottom-16 flex flex-col items-center gap-2 opacity-75">
+                {['لایک', 'دیس', 'نظر', 'ارسال', 'ریمیکس'].map((lbl) => (
                   <div key={lbl} className="flex flex-col items-center gap-0.5">
-                    <div className="h-6 w-6 rounded-full border border-white/40 bg-black/50" />
-                    <span className="text-[8px] font-bold text-white/80">{lbl}</span>
+                    <div className="h-5 w-5 rounded-full border border-rose-300/60 bg-black/65" />
+                    <span className="text-[7px] font-bold text-white/85">{lbl}</span>
                   </div>
                 ))}
               </div>
-              <div className="absolute inset-x-3 bottom-3 rounded-lg border border-dashed border-rose-400/50 bg-rose-950/35 px-2.5 py-1.5 text-[9px] text-rose-100/80 flex items-center justify-between">
+              {/* Bottom Shorts title/channel danger zone */}
+              <div className="absolute inset-x-2.5 bottom-2.5 rounded-lg border border-dashed border-rose-400/60 bg-rose-950/45 px-2.5 py-1.5 text-[8px] text-rose-100/90 flex items-center justify-between">
                 <span>محدوده دکمه‌ها و عنوان یوتیوب شورتس</span>
                 <span className="font-mono-num">@Channel</span>
               </div>

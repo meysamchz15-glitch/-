@@ -68,6 +68,21 @@ export interface BridgeHealthCheck {
   checkedAt: string;
   mode?: 'local_direct' | 'browser_tunnel' | 'server_tunnel';
   technicalCode?: string;
+  version?: number;
+  hasCookies?: boolean;
+  storageDisplay?: string;
+}
+
+export interface LiveOperationProgress {
+  active: boolean;
+  title: string;
+  stage: string;
+  percent: number;
+  speedText?: string;
+  etaText?: string;
+  bytesText?: string;
+  elapsedSec?: number;
+  tone?: 'amber' | 'emerald' | 'sky' | 'rose';
 }
 
 export interface TermuxDownloadProgress {
@@ -151,6 +166,7 @@ export interface SubtitleSegment {
 
 export interface YouTubeSeoPack {
   title: string;
+  titleVariations?: string[];
   titleEn?: string;
   description?: string;
   descriptionEn?: string;
@@ -218,7 +234,13 @@ export interface VisualCue {
   licenseNote?: string;
 }
 
-export type CtaKind = 'like' | 'subscribe' | 'comment' | 'share';
+export type CtaKind =
+  | 'like'
+  | 'subscribe'
+  | 'comment'
+  | 'share'
+  | 'bell'
+  | 'pinned_comment';
 
 export interface CtaOverlayCue {
   id: string;
@@ -376,6 +398,7 @@ export interface ClipCandidate {
   instagramPack?: InstagramReelsPack;
   agentDeliberation?: AgentDeliberationReport;
   recommendedFocusX?: number; // 0.15 - 0.85 horizontal speaker focus
+  profanityIntervals?: Array<{ startSec: number; endSec: number; word?: string }>;
   status: 'candidate' | 'clipped' | 'published';
 }
 
@@ -416,6 +439,7 @@ export interface EditorSettings {
   enableFilmGrain?: boolean;
   activePresetId?: EditorPresetId;
   captionMotionStyle?: CaptionMotionStyle;
+  prependCoverFrame02s?: boolean;
   transformativeEdit?: TransformativeEditConfig;
 }
 
@@ -647,7 +671,10 @@ export interface PromptTuningConfig {
   adviceWeight: number; // 0.5-2.0
   storyWeight: number; // 0.5-2.0
   controversyWeight: number; // 0.5-2.0
+  viralControversyThreshold?: number; // 40-98 (lower = catches more spicy/controversial takes)
+  hookSensitivity?: number; // 40-98 (higher = stricter/punchier 3s hook boost)
   customInstructions: string;
+  targetClipCount?: 3 | 4 | 5 | 6;
 }
 
 export type CoverStyleTemplate = 'shock_amber' | 'studio_dark' | 'split_neon';

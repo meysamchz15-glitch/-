@@ -3,18 +3,22 @@ import {
   Activity,
   AlertTriangle,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
+  Copy,
   Loader2,
   RefreshCw,
   Search,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   Wifi,
   WifiOff,
+  Wrench,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -23,6 +27,17 @@ import type {
   SystemDiagnosticReport,
 } from '../shared/types';
 import { filterStudioLogs } from '../utils/diagnostics';
+import {
+  getCategoryLabelFa,
+  summarizeLiveLogErrors,
+} from '../utils/errorKnowledge';
+import {
+  buildNoTunnelRecoveryGuide,
+  LOCAL_TERMUX_BRIDGE_URL,
+  probeTermuxWithAutoFallback,
+  validateTermuxCookiesDirect,
+} from '../utils/termuxBridge';
+import { TermuxRecoveryCard } from './TermuxRecoveryCard';
 
 interface StepLogsProps {
   logs: StudioLogEntry[];
@@ -35,6 +50,7 @@ interface StepLogsProps {
   testingTermux?: boolean;
   termuxOnline?: boolean;
   termuxTunnelUrl?: string;
+  termuxPairingCode?: string;
   onTestTermuxBridge?: () => Promise<void>;
 }
 
@@ -79,12 +95,122 @@ export const StepLogs: React.FC<StepLogsProps> = ({
   testingTermux = false,
   termuxOnline = false,
   termuxTunnelUrl,
+  termuxPairingCode = '',
   onTestTermuxBridge,
 }) => {
   const [levelFilter, setLevelFilter] = useState<'all' | StudioLogLevel>('all');
   const [query, setQuery] = useState('');
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [copiedRuleCmdId, setCopiedRuleCmdId] = useState<string | null>(null);
+  const [showRecoveryGuide, setShowRecoveryGuide] = useState(false);
+  const [stageResults, setStageResults] = useState<
+    Record<string, { status: 'idle' | 'running' | 'ok' | 'warn' | 'err'; note: string }>
+  >({});
+
+  const runStageTest = async (stage: 'cookies' | 'captions' | 'audio' | 'render') => {
+    setStageResults((prev) => ({
+      ...prev,
+      [stage]: { status: 'running', note: 'در حال تست...' },
+    }));
+    const resolveActiveProbe = async () => {
+      const auto = await probeTermuxWithAutoFallback({
+        tunnelUrl: termuxTunnelUrl,
+        localTimeoutMs: 1100,
+        tunnelTimeoutMs: 2200,
+      });
+      if (auto.preferredMode === 'local_direct') {
+        return { baseUrl: LOCAL_TERMUX_BRIDGE_URL, hit: auto.localDirect };
+      }
+      if (auto.preferredMode === 'browser_tunnel' && auto.browserTunnel?.reachable) {
+        return { baseUrl: auto.browserTunnel.baseUrl, hit: auto.browserTunnel };
+      }
+      return { baseUrl: LOCAL_TERMUX_BRIDGE_URL, hit: null };
+    };
+    try {
+      if (stage === 'cookies') {
+        const active = await resolveActiveProbe();
+        if (!active.hit?.reachable) {
+          setStageResults((prev) => ({
+            ...prev,
+            cookies: {
+              status: 'err',
+              note: 'پل Termux در دسترس نیست. دستور NO_TUNNEL=1 bash ~/soheil.sh را اجرا کنید.',
+            },
+          }));
+          return;
+        }
+        const res = await validateTermuxCookiesDirect({
+          baseUrl: active.baseUrl,
+          pairingCode: termuxPairingCode,
+          timeoutMs: 8000,
+        });
+        setStageResults((prev) => ({
+          ...prev,
+          cookies: {
+            status: res.ok && res.valid ? 'ok' : res.cookiePath ? 'warn' : 'err',
+            note:
+              res.reason ||
+              (res.valid
+                ? `کوکی‌ها سالم هستند${res.cookiePath ? ` (${res.cookiePath})` : ''}.`
+                : 'کوکی معتبر روی گوشی یافت نشد.'),
+          },
+        }));
+        return;
+      }
+      if (stage === 'captions') {
+        const active = await resolveActiveProbe();
+        const probe = active.hit;
+        const capReady = Boolean(probe?.reachable && (probe.version ?? 0) >= 7);
+        setStageResults((prev) => ({
+          ...prev,
+          captions: {
+            status: capReady ? 'ok' : probe?.reachable ? 'warn' : 'err',
+            note: capReady
+              ? `دریافت فوق‌سریع زیرنویس (/captions) آماده است (${active.baseUrl}).`
+              : probe?.reachable
+                ? 'پل قدیمی است؛ اسکریپت v7 را اجرا کنید.'
+                : 'پل Termux در دسترس نیست (NO_TUNNEL=1 bash ~/soheil.sh).',
+          },
+        }));
+        return;
+      }
+      if (stage === 'audio') {
+        const active = await resolveActiveProbe();
+        const probe = active.hit;
+        const audioReady = Boolean(probe?.reachable && (probe.version ?? 0) >= 5);
+        setStageResults((prev) => ({
+          ...prev,
+          audio: {
+            status: audioReady ? 'ok' : probe?.reachable ? 'warn' : 'err',
+            note: audioReady
+              ? `مسیر دریافت صوت سبک آماده است (${active.baseUrl}).`
+              : probe?.reachable
+                ? 'اسکریپت Termux را به نسخه جدید آپدیت کنید.'
+                : 'برای صوت سبک، Termux را روشن کنید.',
+          },
+        }));
+        return;
+      }
+      const report = await onRunDiagnostics();
+      const ff = report?.checks.find((c) => c.id.toLowerCase().includes('ffmpeg'));
+      setStageResults((prev) => ({
+        ...prev,
+        render: {
+          status: ff?.status === 'ok' ? 'ok' : ff?.status === 'warning' ? 'warn' : report ? 'err' : 'warn',
+          note: ff?.detail || 'اسکن موتور FFmpeg و سرور انجام شد.',
+        },
+      }));
+    } catch (err) {
+      setStageResults((prev) => ({
+        ...prev,
+        [stage]: {
+          status: 'err',
+          note: err instanceof Error ? err.message : 'اجرای تست ناموفق بود.',
+        },
+      }));
+    }
+  };
 
   const counts = useMemo(() => {
     let error = 0;
@@ -104,6 +230,34 @@ export const StepLogs: React.FC<StepLogsProps> = ({
     () => filterStudioLogs(logs, { level: levelFilter, query }),
     [logs, levelFilter, query]
   );
+
+  const errorGroups = useMemo(() => summarizeLiveLogErrors(logs), [logs]);
+
+  const recoveryGuide = useMemo(() => {
+    const latestTermuxErr = logs.find(
+      (l) =>
+        (l.level === 'error' || l.level === 'warning') &&
+        (l.source === 'termux' || /termux|8787|cookie|tunnel|proxy|502|yt-dlp/i.test(`${l.title} ${l.detail}`))
+    );
+    return buildNoTunnelRecoveryGuide({
+      localDirect: termuxOnline
+        ? { reachable: true, baseUrl: 'http://127.0.0.1:8787', latencyMs: 18 }
+        : { reachable: false, baseUrl: 'http://127.0.0.1:8787', latencyMs: 0 },
+      lastErrorText: latestTermuxErr
+        ? `${latestTermuxErr.title} | ${latestTermuxErr.detail}`
+        : undefined,
+    });
+  }, [logs, termuxOnline]);
+
+  const handleCopyRuleCommand = async (ruleId: string, cmd: string) => {
+    try {
+      await navigator.clipboard?.writeText(cmd);
+      setCopiedRuleCmdId(ruleId);
+      setTimeout(() => setCopiedRuleCmdId((prev) => (prev === ruleId ? null : prev)), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const selectedLogs = useMemo(
     () => logs.filter((l) => Boolean(selectedIds[l.id])),
@@ -242,6 +396,211 @@ export const StepLogs: React.FC<StepLogsProps> = ({
               <span>پاک کردن</span>
             </button>
           </div>
+        </div>
+
+        {/* Compact Studio Readiness Summary & Recommended Next Step */}
+        <div
+          data-testid="logs-readiness-summary"
+          className="rounded-xl border border-slate-800 bg-[#0B0D12] p-3.5 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between"
+        >
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-extrabold text-slate-100">
+              <span>خلاصه وضعیت استودیو:</span>
+              <span className={counts.error > 0 ? 'text-rose-300' : 'text-emerald-300'}>
+                {counts.error > 0
+                  ? `${counts.error} خطا نیازمند بررسی`
+                  : 'بدون خطای فعال'}
+              </span>
+              <span className="text-slate-600">·</span>
+              <span className={termuxOnline ? 'text-emerald-300' : 'text-amber-300'}>
+                {termuxOnline ? 'Termux متصل' : 'Termux آفلاین'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              {counts.error > 0
+                ? 'قدم بعدی پیشنهادی: روی دکمه «رفع خطا با دستیار» کنار خطای قرمز بزنید تا راه‌حل دقیق و کوتاه فارسی اجرا شود.'
+                : !termuxOnline
+                  ? 'قدم بعدی پیشنهادی: دستور NO_TUNNEL=1 bash ~/soheil.sh را در Termux اجرا کنید تا اتصال پینگ صفر برقرار شود.'
+                  : 'همه چیز آماده است؛ می‌توانید مستقیم در مرحله شکار یا تدوین چند شورتس را یکجا رندر و خصوصی در یوتیوب آپلود کنید.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="toggle-logs-recovery-guide-btn"
+              onClick={() => setShowRecoveryGuide((prev) => !prev)}
+              className="inline-flex min-h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-bold text-amber-200 hover:bg-amber-500/20 transition-colors"
+            >
+              <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{showRecoveryGuide ? 'بستن راهنمای No-Tunnel' : 'راهنمای قطع اتصال Termux'}</span>
+            </button>
+            {counts.error > 0 && (
+              <button
+                type="button"
+                data-testid="one-click-diagnose-errors-btn"
+                onClick={() => {
+                  const errs = logs.filter((l) => l.level === 'error' || l.level === 'warning').slice(0, 8);
+                  onSendLogsToChatbot(
+                    errs,
+                    'این خطاها را کوتاه و ساده به فارسی توضیح بده و دکمه رفع خطای یک‌کلیکی پیشنهاد کن.'
+                  );
+                }}
+                className="inline-flex min-h-[36px] shrink-0 items-center justify-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/15 px-3 text-xs font-bold text-rose-200 hover:bg-rose-500/25 transition-colors"
+              >
+                <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>رفع خطا با دستیار</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* User-Friendly No-Tunnel / Termux Disconnect Recovery Card */}
+        {(showRecoveryGuide || !termuxOnline) && (
+          <TermuxRecoveryCard
+            guide={recoveryGuide}
+            compact={!showRecoveryGuide}
+            testing={testingTermux}
+            onRetryTest={onTestTermuxBridge ? () => void onTestTermuxBridge() : undefined}
+          />
+        )}
+
+        {/* Deduplicated Smart Error Knowledge Panel */}
+        {errorGroups.length > 0 && (
+          <div
+            data-testid="error-knowledge-panel"
+            className="rounded-xl border border-rose-500/30 bg-[#0A0D14] p-3.5 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-rose-200">
+                <Wrench className="h-4 w-4 text-rose-400 shrink-0" aria-hidden="true" />
+                <span>دانش رفع خطا و ریشه‌یابی هوشمند ({errorGroups.length} الگوی شناسایی‌شده)</span>
+              </div>
+              <span className="text-[10px] text-slate-400">
+                خطاهای تکراری در یک راه‌حل دقیق جمع شده‌اند
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
+              {errorGroups.slice(0, 6).map((group) => {
+                const { diagnosis } = group;
+                const copied = copiedRuleCmdId === diagnosis.ruleId;
+                return (
+                  <div
+                    key={diagnosis.ruleId}
+                    className={`rounded-xl border p-3 space-y-2 ${
+                      diagnosis.severity === 'critical'
+                        ? 'border-rose-500/35 bg-rose-950/15'
+                        : 'border-amber-500/30 bg-amber-950/10'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-bold text-slate-200">
+                            {getCategoryLabelFa(diagnosis.category)}
+                          </span>
+                          <span className="font-mono-num text-slate-400">
+                            {group.count}× رخداد
+                          </span>
+                          {diagnosis.autoRetryable && (
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-bold text-emerald-300">
+                              قابل تلاش مجدد خودکار
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="text-xs font-extrabold text-slate-100 leading-snug">
+                          {diagnosis.titleFa}
+                        </h3>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSendLogsToChatbot(
+                            [group.sampleEntry],
+                            `برای خطای «${diagnosis.titleFa}» راهکار دقیق و سریع بده.`
+                          )
+                        }
+                        className="shrink-0 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-500/20"
+                      >
+                        دستیار
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                      <strong className="text-slate-200">علت: </strong>
+                      {diagnosis.causeFa}
+                    </p>
+                    <p className="text-[11px] text-amber-200/95 leading-relaxed">
+                      <strong className="text-amber-300">رفع سریع: </strong>
+                      {diagnosis.quickFixFa}
+                    </p>
+
+                    {diagnosis.termuxCommand && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/60 px-2.5 py-1.5">
+                        <code dir="ltr" className="overflow-x-auto text-[10px] font-mono-num text-emerald-300 select-all">
+                          {diagnosis.termuxCommand}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyRuleCommand(diagnosis.ruleId, diagnosis.termuxCommand!)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-slate-100 hover:bg-slate-700"
+                        >
+                          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                          <span>{copied ? 'کپی شد' : 'کپی'}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Individual Stage Quick-Tests (Cookies / Captions / Audio / Render) */}
+        <div
+          data-testid="stage-quick-tests-grid"
+          className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4"
+        >
+          {(
+            [
+              { id: 'cookies', title: 'تست کوکی‌های یوتیوب' },
+              { id: 'captions', title: 'تست دریافت زیرنویس' },
+              { id: 'audio', title: 'تست دریافت صوت سبک' },
+              { id: 'render', title: 'تست موتور رندر FFmpeg' },
+            ] as const
+          ).map((st) => {
+            const r = stageResults[st.id];
+            return (
+              <div
+                key={st.id}
+                className="rounded-xl border border-slate-800 bg-[#0B0D12] p-2.5 flex flex-col justify-between gap-2"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[11px] font-bold text-slate-200">{st.title}</span>
+                    {r?.status === 'ok' && <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
+                    {r?.status === 'warn' && <AlertTriangle className="h-3.5 w-3.5 text-amber-300 shrink-0" />}
+                    {r?.status === 'err' && <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />}
+                  </div>
+                  {r?.note && (
+                    <p className="text-[10px] leading-relaxed text-slate-400 line-clamp-2">
+                      {r.note}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid={`stage-test-${st.id}-btn`}
+                  disabled={r?.status === 'running'}
+                  onClick={() => void runStageTest(st.id)}
+                  className="min-h-[30px] rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-semibold text-slate-200 hover:border-amber-400/50 hover:text-amber-300 disabled:opacity-50"
+                >
+                  {r?.status === 'running' ? 'در حال بررسی...' : 'اجرای تست'}
+                </button>
+              </div>
+            );
+          })}
         </div>
 
         {/* System Diagnostics Report Panel */}

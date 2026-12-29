@@ -33,6 +33,7 @@ import {
   evaluateBrandSafety,
   evaluateMultiAgentConsensus,
   extractClientYouTubeId,
+  maskPersianProfanity,
 } from '../src/utils/clipMath';
 import { estimateChannelRevenueHeuristic } from '../src/utils/revenueCrm';
 import {
@@ -42,6 +43,11 @@ import {
   isRecoverableGeminiError,
   sanitizeChatHistoryForGemini,
 } from '../src/utils/diagnostics';
+import {
+  buildClickbaitThumbnailPrompt,
+  clampSensitivity,
+} from '../src/utils/thumbnailTuning';
+import { compositePersianThumbnailText } from './ffmpegPipeline';
 import { getServerLogs } from './logger';
 
 const PRIMARY_MODEL = 'gemini-helium';
@@ -224,18 +230,21 @@ function getAudioAiClient(): GoogleGenAI {
 const BRAND_SAFETY_SYSTEM_INSTRUCTION = `
 شما «شورای ۵ ایجنت استودیو کلیپر وایرال سهیل اقتصادی» در @SoheilEghtesadi-Official هستید (شامل ۳ ایجنت شکار، تدوین و سئو + ۲ استاد ارشد ادیت شورتس: استاد ادیت بصری و استاد ساند/میم).
 
-قوانین طلایی، الگوریتم ساعت اول و استاندارد کیفیت شورتس:
-1. هدف، پیدا کردن ۵ تا ۱۰ کلیپ عمودی ۹:۱۶ با مدت ۲۵ تا ۵۸ ثانیه است که بیشترین پتانسیل عبور از ۱۰۰ هزار ویو (100K+ Views) را دارند و در مسیر رشد یوتیوب (۱٬۰۰۰ سابسکرایبر + ۱۰ میلیون ویو شورتس در ۹۰ روز) قرار می‌گیرند.
-2. معیار طلایی ۳۰ تا ۶۰ دقیقه اول یوتیوب شورتس (Seed Audience Test):
-   - ۳ ثانیه اول باید فوراً کنجکاوی بسازد تا نرخ Viewed vs Swiped Away بالای ۷۵٪ بماند.
-   - پایان کلیپ باید حلقه بازپخش (Loop >100%) و کامنت‌پذیری/سابسکرایب بسازد.
-3. صدای واقعی سهیل اقتصادی (Real Speaker Audio Only): هرگز جمله مصنوعی نسازید؛ فقط بازه‌های واقعی کلام سهیل و واکنش‌های محمد را استخراج کنید. بازه‌های سکوت کامل یا اوتروهای بی‌صدا (Dead Audio / Outro) را انتخاب نکنید.
-4. همه لحظات جذاب و باپتانسیل را با verdict = "PASS" و brandSafety = 100 برگردانید. تمرکز اصلی روی نرخ توقف اسواپ (۳ ثانیه اول)، تکمیل ویدیو و تعامل الگوریتم یوتیوب است.
-5. برای هر لحظه تولید کن:
+قوانین طلایی، قلاب انفجاری (Golden Hook Rule)، الگوریتم ساعت اول و استاندارد کیفیت شورتس:
+1. هدف، پیدا کردن کلیپ‌های عمودی ۹:۱۶ با مدت طلایی **۳۵ تا ۵۲ ثانیه** (در بازه مجاز ۲۵ تا ۵۸ ثانیه) است که بیشترین پتانسیل عبور از ۱۰۰ هزار ویو (100K+ Views) را دارند.
+2. قانون قلاب طلایی (Golden Hook Rule — بسیار حیاتی):
+   - startSec باید دقیقاً روی یک جمله شوکه‌کننده، ادعای جسورانه، آمار دلاری/درصدی یا حقیقت تلخ شروع شود.
+   - هرگز با سلام، احوالپرسی («سلام بچه‌ها»، «خوش اومدید»)، مقدمه‌چینی یا کلمات پرکننده شروع نکنید!
+   - پایان کلیپ (endSec) باید جمله‌ای تمام‌شده و قابل حلقه شدن (Loopable Ending) باشد تا نرخ بازپخش از ۱۰۰٪ عبور کند.
+3. تشخیص الفاظ نامناسب (Profanity Flagging):
+   - اگر در بازه انتخاب‌شده لفظ رکیک یا فحش فارسی/انگلیسی وجود دارد، دقیقاً بازه زمانی نسبی آن را (از ابتدای کلیپ) در profanityIntervals برگردان تا در FFmpeg بی‌صدا شود و متن آن را در زیرنویس با *** سانسور کن.
+4. صدای واقعی گوینده (Real Speaker Audio Only): هرگز جمله مصنوعی نسازید؛ فقط بازه‌های واقعی کلام گوینده را استخراج کنید. بازه‌های سکوت کامل یا اوتروهای بی‌صدا را انتخاب نکنید.
+5. همه لحظات جذاب و باپتانسیل را با verdict = "PASS" و brandSafety = 100 برگردانید.
+6. برای هر لحظه تولید کن:
    - یک جمله اوج ۲.۵ ثانیه‌ای برای Flash-Forward Hook (در همان بازه کلیپ)
-   - متن کامل فارسی برای زیرنویس کینتیک
+   - متن کامل فارسی برای زیرنویس کینتیک (با سانسور *** برای الفاظ نامناسب)
    - ۱ تا ۲ کارت گرافیکی کوتاه (Callout مثل «۷ مدرک PhD»)
-   - بسته کامل سئو الگوریتم یوتیوب شورتس (عنوان زیر ۹۰ کاراکتر، توضیحات بهینه‌شده برای سرچ یوتیوب، هشتگ‌ها، مخاطب هدف دقیق، تگ‌ها و کامنت پین‌شده برای تحریک تعامل ساعت اول) + بسته اینستاگرام ریلز.
+   - بسته سئو ضداسپم یوتیوب شورتس: ۳ تیتر پیشنهادی (titleVariations) کوتاه، کنجکاوکننده و زیر ۵۵ کاراکتر **بدون هیچ هشتگ اسپم مثل #ترند یا #شورت داخل تیتر**، توضیحات تمیز، حداکثر ۳ تا ۵ هشتگ تخصصی نیچ و یک کامنت پین‌شده سوالی قوی.
 `.trim();
 
 const MOMENT_RESPONSE_SCHEMA = {
@@ -291,7 +300,20 @@ const MOMENT_RESPONSE_SCHEMA = {
           cleanControversyScore: { type: Type.INTEGER },
           transcriptPreview: {
             type: Type.STRING,
-            description: 'متن گفتار فارسی دقیق این بازه برای زیرنویس کینتیک.',
+            description: 'متن گفتار فارسی دقیق این بازه برای زیرنویس کینتیک (در صورت وجود لفظ رکیک با *** سانسور شود).',
+          },
+          profanityIntervals: {
+            type: Type.ARRAY,
+            description: 'بازه زمانی نسبی (از شروع کلیپ) برای بی‌صدا کردن الفاظ رکیک در FFmpeg',
+            items: {
+              type: Type.OBJECT,
+              required: ['startSec', 'endSec'],
+              properties: {
+                startSec: { type: Type.NUMBER },
+                endSec: { type: Type.NUMBER },
+                word: { type: Type.STRING },
+              },
+            },
           },
           reasonSummary: {
             type: Type.STRING,
@@ -315,15 +337,20 @@ const MOMENT_RESPONSE_SCHEMA = {
             type: Type.OBJECT,
             required: ['title', 'titleEn', 'description', 'descriptionEn', 'pinnedComment', 'pinnedCommentEn', 'tags', 'hashtags', 'hashtagsEn', 'targetAudience'],
             properties: {
-              title: { type: Type.STRING, description: 'تیتر سئو فارسی یوتیوب شورتس زیر ۸۸ کاراکتر همراه با #Shorts' },
-              titleEn: { type: Type.STRING, description: 'Concise punchy English YouTube Shorts title under 88 chars ending with #Shorts' },
+              title: { type: Type.STRING, description: 'تیتر سئو فارسی یوتیوب شورتس زیر ۵۵ کاراکتر بدون هشتگ اسپم مثل #ترند یا #شورت' },
+              titleVariations: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '۳ تیتر جایگزین پرکلیک فارسی زیر ۵۵ کاراکتر بدون هشتگ اسپم',
+              },
+              titleEn: { type: Type.STRING, description: 'Concise punchy English YouTube Shorts title under 70 chars without spam hashtags' },
               description: { type: Type.STRING, description: 'توضیحات ۲ تا ۴ خطی بهینه‌شده برای الگوریتم جستجو و پیشنهاد یوتیوب شورتس (فارسی)' },
               descriptionEn: { type: Type.STRING, description: '2-3 line English SEO description optimized for YouTube Shorts search & international Persian diaspora viewers' },
-              pinnedComment: { type: Type.STRING, description: 'سوال تعاملی کوتاه فارسی برای کامنت پین‌شده' },
+              pinnedComment: { type: Type.STRING, description: 'سوال تعاملی کوتاه و قوی فارسی برای کامنت پین‌شده' },
               pinnedCommentEn: { type: Type.STRING, description: 'Short engaging English question for pinned comment' },
               tags: { type: Type.ARRAY, items: { type: Type.STRING } },
               tagsEn: { type: Type.ARRAY, items: { type: Type.STRING } },
-              hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              hashtags: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'حداکثر ۳ تا ۵ هشتگ تخصصی نیچ' },
               hashtagsEn: { type: Type.ARRAY, items: { type: Type.STRING } },
               targetAudience: { type: Type.STRING, description: 'مخاطب هدف دقیق این ویدیو (مثلاً کارآفرینان و جوانان ۱۸ تا ۴۰ سال)' },
               algorithmTips: { type: Type.ARRAY, items: { type: Type.STRING }, description: '۲ تا ۴ نکته کوتاه برای گرفتن ویو و ماندگاری بیشتر' },
@@ -363,6 +390,7 @@ interface RawGeminiCandidate {
   storyScore: number;
   cleanControversyScore: number;
   transcriptPreview: string;
+  profanityIntervals?: Array<{ startSec: number; endSec: number; word?: string }>;
   reasonSummary: string;
   callouts: Array<{
     text: string;
@@ -375,15 +403,49 @@ interface RawGeminiCandidate {
   instagramPack: InstagramReelsPack;
 }
 
+function getTargetClipCountLabel(tuning?: PromptTuningConfig): string {
+  const n = tuning?.targetClipCount;
+  if (n && n >= 3 && n <= 6) {
+    return `دقیقاً ${n}`;
+  }
+  return '۴ تا ۶';
+}
+
+function stripSpamHashtagsFromTitle(raw: string): string {
+  return String(raw || '')
+    .replace(/#(?:ترند|شورت|شورتس|shorts|viral|وایرال|اکسپلور|explore|fyp)\b/giu, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 58);
+}
+
 function buildTuningInstruction(tuning?: PromptTuningConfig): string {
   if (!tuning) return '';
+  const controversyThreshold = clampSensitivity(tuning.viralControversyThreshold, 68);
+  const hookSensitivity = clampSensitivity(tuning.hookSensitivity, 75);
+  const controversyGuidance =
+    controversyThreshold <= 60
+      ? 'حالت شکار جنجال تهاجمی: جملات خلاف‌عرف، نقد صریح، حقیقت‌های تلخ مالی و چالش‌های فکری تیز را با اولویت بالا شکار کن.'
+      : controversyThreshold >= 78
+        ? 'حالت جنجال کنترل‌شده: فقط تلنگرهای کاملاً مستند و محترمانه بدون ریسک حاشیه منفی را انتخاب کن.'
+        : 'حالت متعادل: تلنگرهای تیز و بحث‌برانگیز اما سازنده و حرفه‌ای برای کامنت بیشتر را ترجیح بده.';
+  const hookGuidance =
+    hookSensitivity >= 85
+      ? 'سخت‌گیری بسیار بالا در ۳ ثانیه اول: فقط کلیپ‌هایی را تایید کن که جمله اولشان شوک، عدد تکان‌دهنده یا سوال بازکننده ذهن باشد.'
+      : hookSensitivity <= 62
+        ? 'انعطاف بیشتر در قلاب: کلیپ‌های آموزشی عمیق با مقدمه کوتاه اما نتیجه‌گیری قدرتمند هم قابل قبول‌اند.'
+        : 'استاندارد قلاب وایرال: شروع باید فوراً موضوع و تعارض اصلی را با انرژی بالا معرفی کند.';
+
   return `
 تنظیمات کاربری امتیازدهی و اولویت شکار:
+- تعداد کلیپ پیشنهادی: ${getTargetClipCountLabel(tuning)} لحظه وایرال برتر (۳۵ تا ۵۲ ثانیه)
 - وزن‌های اولویت شکار:
   • قلاب ۳ ثانیه اول (Hook): ${tuning.hookWeight.toFixed(1)}x
   • توصیه کاربردی بیزینس و زندگی (Advice): ${tuning.adviceWeight.toFixed(1)}x
   • داستان و روایت جذاب (Story): ${tuning.storyWeight.toFixed(1)}x
   • چالش فکری و تلنگر (Controversy): ${tuning.controversyWeight.toFixed(1)}x
+- حساسیت تشخیص جنجال و تلنگر (آستانه ${controversyThreshold}/100): ${controversyGuidance}
+- حساسیت قدرت قلاب ۳ ثانیه اول (${hookSensitivity}/100): ${hookGuidance}
 ${
   tuning.customInstructions.trim()
     ? `- دستورالعمل سفارشی کاربر (Custom Instructions): ${tuning.customInstructions.trim()}`
@@ -462,30 +524,53 @@ function normalizeCandidates(
       callouts,
     });
 
+    const maskedTranscript = maskPersianProfanity(item.transcriptPreview || '').masked;
+    const maskedHook = maskPersianProfanity(item.hookHeadline || 'لحظه طلایی پادکست').masked;
+    const maskedFfQuote = maskPersianProfanity(item.flashForwardQuote || maskedHook).masked;
+    const rawProfanity = Array.isArray(item.profanityIntervals)
+      ? item.profanityIntervals
+          .filter(
+            (iv) =>
+              iv &&
+              Number.isFinite(Number(iv.startSec)) &&
+              Number.isFinite(Number(iv.endSec)) &&
+              Number(iv.endSec) > Number(iv.startSec)
+          )
+          .map((iv) => ({
+            startSec: Math.max(0, Math.round(Number(iv.startSec) * 100) / 100),
+            endSec: Math.min(Math.max(1, endSec - startSec), Math.round(Number(iv.endSec) * 100) / 100),
+            word: iv.word ? '***' : undefined,
+          }))
+      : undefined;
+
     const candidate: ClipCandidate = {
       id: `clip-${episodeId}-${Date.now()}-${idx + 1}`,
       episodeId,
       episodeTitle,
-      hookHeadline: item.hookHeadline || 'لحظه طلایی پادکست',
+      hookHeadline: maskedHook,
       category,
       startSec,
       endSec,
       flashForwardStartSec: Math.round(ffStart * 10) / 10,
       flashForwardEndSec: Math.round(ffEnd * 10) / 10,
-      flashForwardQuote: item.flashForwardQuote || item.hookHeadline || '',
+      flashForwardQuote: maskedFfQuote,
       scores,
-      transcriptPreview: item.transcriptPreview || '',
+      transcriptPreview: maskedTranscript,
       reasonSummary: item.reasonSummary || '',
       callouts,
       visualCues: defaultCues.visualCues,
       ctaOverlays: defaultCues.ctaOverlays,
       sfxCues: defaultCues.sfxCues,
+      profanityIntervals: rawProfanity && rawProfanity.length > 0 ? rawProfanity : undefined,
       youtubeSeo: {
-        title: (item.youtubeSeo?.title || `${item.hookHeadline || 'لحظه طلایی'} | سهیل اقتصادی #Shorts`).slice(0, 96),
+        title: stripSpamHashtagsFromTitle(item.youtubeSeo?.title || maskedHook),
+        titleVariations: Array.isArray(item.youtubeSeo?.titleVariations)
+          ? item.youtubeSeo.titleVariations.map((t) => stripSpamHashtagsFromTitle(t)).filter(Boolean).slice(0, 3)
+          : undefined,
         titleEn: item.youtubeSeo?.titleEn,
         description:
           item.youtubeSeo?.description ||
-          `${item.hookHeadline}\n\nبخشی ارزشمند از صحبت‌های سهیل اقتصادی درباره ${category}.\n#Shorts #سهیل_اقتصادی`,
+          `${maskedHook}\n\nبخشی ارزشمند از صحبت‌های سهیل اقتصادی درباره ${category}.\n#سهیل_اقتصادی #پادکست_فارسی #توسعه_فردی`,
         descriptionEn: item.youtubeSeo?.descriptionEn,
         pinnedComment:
           item.youtubeSeo?.pinnedComment ||
@@ -493,12 +578,12 @@ function normalizeCandidates(
         pinnedCommentEn: item.youtubeSeo?.pinnedCommentEn,
         tags: item.youtubeSeo?.tags?.length
           ? item.youtubeSeo.tags
-          : ['سهیل اقتصادی', 'پادکست فارسی', 'توسعه فردی', 'بیزینس', 'Shorts'],
+          : ['سهیل اقتصادی', 'پادکست فارسی', 'توسعه فردی', 'بیزینس', 'هوش مالی'],
         tagsEn: item.youtubeSeo?.tagsEn,
         hashtags: item.youtubeSeo?.hashtags?.length
-          ? item.youtubeSeo.hashtags
-          : ['#Shorts', '#سهیل_اقتصادی', '#پادکست_فارسی', '#توسعه_فردی'],
-        hashtagsEn: item.youtubeSeo?.hashtagsEn,
+          ? item.youtubeSeo.hashtags.slice(0, 5)
+          : ['#سهیل_اقتصادی', '#پادکست_فارسی', '#هوش_مالی', '#توسعه_فردی'],
+        hashtagsEn: item.youtubeSeo?.hashtagsEn?.slice(0, 5),
         targetAudience:
           item.youtubeSeo?.targetAudience ||
           'علاقه‌مندان به رشد فردی، کسب‌وکار، مهارت‌های زندگی و مخاطبان فارسی‌زبان ۱۸ تا ۴۵ سال',
@@ -511,8 +596,20 @@ function normalizeCandidates(
     };
 
     const enrichedSeo = buildBilingualYouTubeSeo(candidate);
+    const cleanTitleVars = (candidate.youtubeSeo?.titleVariations || [])
+      .map((t) => stripSpamHashtagsFromTitle(t))
+      .filter(Boolean)
+      .slice(0, 3);
     candidate.youtubeSeo = {
-      title: enrichedSeo.title,
+      title: stripSpamHashtagsFromTitle(enrichedSeo.title) || stripSpamHashtagsFromTitle(maskedHook),
+      titleVariations:
+        cleanTitleVars.length >= 2
+          ? cleanTitleVars
+          : [
+              stripSpamHashtagsFromTitle(maskedHook),
+              stripSpamHashtagsFromTitle(`${maskedHook} | حقیقت تلخ`),
+              stripSpamHashtagsFromTitle(`چرا اکثریت درباره «${category}» اشتباه می‌کنند؟`),
+            ].slice(0, 3),
       titleEn: enrichedSeo.titleEn,
       description: enrichedSeo.description,
       descriptionEn: enrichedSeo.descriptionEn,
@@ -520,8 +617,8 @@ function normalizeCandidates(
       pinnedCommentEn: enrichedSeo.pinnedCommentEn,
       tags: enrichedSeo.tags,
       tagsEn: enrichedSeo.tagsEn,
-      hashtags: enrichedSeo.hashtags,
-      hashtagsEn: enrichedSeo.hashtagsEn,
+      hashtags: (enrichedSeo.hashtags || []).filter((h) => !/#(?:ترند|شورت|شورتس|shorts|viral)\b/i.test(h)).slice(0, 5),
+      hashtagsEn: (enrichedSeo.hashtagsEn || []).slice(0, 5),
       targetAudience: enrichedSeo.targetAudience,
       algorithmTips: enrichedSeo.algorithmTips,
       madeForKids: false,
@@ -641,12 +738,12 @@ export async function analyzeAudioFileWithGemini(params: {
 بازه‌های سکوت شناسایی‌شده توسط FFmpeg (که نباید روی آن‌ها کلیپ بسته شود): ${silenceSummary}
 ${tuningText ? `\n${tuningText}\n` : ''}
 ${learningText ? `\n${learningText}\n` : ''}
-لطفاً با مشورت شورای ۵ ایجنت صدای واقعی گوینده را گوش کن و ۵ تا ۸ بازه طلایی (${
-    params.durationSec < 60 ? 'متناسب با مدت فایل' : '۲۵ تا ۵۸ ثانیه'
+لطفاً با مشورت شورای ۵ ایجنت صدای واقعی گوینده را گوش کن و ${getTargetClipCountLabel(params.tuning)} بازه طلایی (${
+    params.durationSec < 60 ? 'متناسب با مدت فایل' : '۳۵ تا ۵۲ ثانیه — با شروع مستقیم روی قلاب شوک، آمار یا حقیقت تلخ، بدون سلام و مقدمه‌چینی'
   }) با تایم‌کد دقیق startSec و endSec داخل بازه 0 تا ${params.durationSec.toFixed(
     1
   )} ثانیه استخراج کن.
-همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی بنویس.
+همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی (با سانسور *** در صورت وجود فحش) بنویس.
 `.trim();
 
   const stat = fs.statSync(params.audioPath);
@@ -775,13 +872,13 @@ export async function analyzeVideoFileWithGemini(params: {
 بازه‌های سکوت شناسایی‌شده توسط FFmpeg (که نباید روی آن‌ها کلیپ بسته شود): ${silenceSummary}
 ${tuningText ? `\n${tuningText}\n` : ''}
 ${learningText ? `\n${learningText}\n` : ''}
-لطفاً با مشورت شورای ۵ ایجنت **هم تصویر ویدیو (حالات چهره، حرکات دست، تغییر صحنه، نمودارها و اسلایدها)** و **هم صدای واقعی گوینده** را با هم بررسی کن و ۵ تا ۸ بازه طلایی (${
-    params.durationSec < 60 ? 'متناسب با مدت فایل' : '۲۵ تا ۵۸ ثانیه'
+لطفاً با مشورت شورای ۵ ایجنت **هم تصویر ویدیو (حالات چهره، حرکات دست، تغییر صحنه، نمودارها و اسلایدها)** و **هم صدای واقعی گوینده** را با هم بررسی کن و ${getTargetClipCountLabel(params.tuning)} بازه طلایی (${
+    params.durationSec < 60 ? 'متناسب با مدت فایل' : '۳۵ تا ۵۲ ثانیه — شروع مستقیم روی شوک/آمار/حقیقت تلخ بدون سلام'
   }) با تایم‌کد دقیق startSec و endSec داخل بازه 0 تا ${params.durationSec.toFixed(
     1
   )} ثانیه استخراج کن.
 لحظاتی را انتخاب کن که از نظر بصری و کلامی بیشترین قلاب ۳ ثانیه اول (Visual + Verbal Hook) و پتانسیل وایرال شدن در شورتس ۹:۱۶ را دارند.
-همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی بنویسید.
+همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی (با سانسور *** در صورت وجود فحش) بنویس.
 `.trim();
 
   const stat = fs.statSync(params.videoPath);
@@ -936,12 +1033,12 @@ ${frameTimestampsNote}
 بازه‌های سکوت شناسایی‌شده توسط FFmpeg (که نباید روی آن‌ها کلیپ بسته شود): ${silenceSummary}
 ${tuningText ? `\n${tuningText}\n` : ''}
 ${learningText ? `\n${learningText}\n` : ''}
-لطفاً با مشورت شورای ۵ ایجنت **هم متن و لحن واقعی صدای گوینده** و **هم فضای بصری فریم‌های کلیدی (حالات چهره، موقعیت گوینده، لوکیشن، نمودار/اسلاید و نورپردازی)** را هم‌زمان بررسی کن و ۵ تا ۸ بازه طلایی (${
-    params.durationSec < 60 ? 'متناسب با مدت فایل' : '۲۵ تا ۵۸ ثانیه'
+لطفاً با مشورت شورای ۵ ایجنت **هم متن و لحن واقعی صدای گوینده** و **هم فضای بصری فریم‌های کلیدی (حالات چهره، موقعیت گوینده، لوکیشن، نمودار/اسلاید و نورپردازی)** را هم‌زمان بررسی کن و ${getTargetClipCountLabel(params.tuning)} بازه طلایی (${
+    params.durationSec < 60 ? 'متناسب با مدت فایل' : '۳۵ تا ۵۲ ثانیه — شروع مستقیم روی قلاب شوک/آمار/حقیقت تلخ بدون سلام'
   }) با تایم‌کد دقیق startSec و endSec داخل بازه 0 تا ${params.durationSec.toFixed(
     1
   )} ثانیه استخراج کن.
-همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی بنویسید.
+همه لحظات جذاب را با verdict="PASS" برگردانید و زیرنویس دقیق فارسی (transcriptPreview) را مطابق کلام واقعی (با سانسور *** در صورت وجود فحش) بنویس.
 `.trim();
 
   const stat = fs.statSync(params.audioPath);
@@ -1062,6 +1159,74 @@ ${learningText ? `\n${learningText}\n` : ''}
 
   if (normalized.length === 0) {
     throw new Error('جیمینای از بسته صوت و فریم‌های کلیدی این اپیزود لحظه‌ای استخراج نکرد.');
+  }
+
+  return normalized;
+}
+
+export async function analyzeTranscriptCaptionsWithGemini(params: {
+  transcriptText: string;
+  episodeId: string;
+  episodeTitle: string;
+  durationSec?: number;
+  tuning?: PromptTuningConfig;
+  clippedHistory?: ClippedHistoryRecord[];
+  portfolioEntries?: PortfolioEntry[];
+  portfolioSummary?: PortfolioAnalyticsSummary | null;
+}): Promise<ClipCandidate[]> {
+  const ai = getAiClient();
+  const tuningText = buildTuningInstruction(params.tuning);
+  const learningText =
+    params.portfolioEntries && params.portfolioSummary
+      ? buildLearningPromptContextFromPortfolio(params.portfolioEntries, params.portfolioSummary)
+      : '';
+  const cleanTranscript = String(params.transcriptText || '').trim().slice(0, 85000);
+  if (!cleanTranscript || cleanTranscript.length < 40) {
+    throw new Error('متن زیرنویس برای تحلیل لحظات وایرال خیلی کوتاه یا خالی است.');
+  }
+
+  const prompt = `
+متن کامل زیرنویس تایم‌کددار اپیزود «${params.episodeTitle}» (فرمت [ثانیه] متن):
+${cleanTranscript}
+${tuningText ? `\n${tuningText}\n` : ''}
+${learningText ? `\n${learningText}\n` : ''}
+بر اساس این زیرنویس تایم‌کددار، ${getTargetClipCountLabel(params.tuning)} لحظه وایرال طلایی (۳۵ تا ۵۲ ثانیه) استخراج کن.
+- شروع (startSec) باید دقیقاً روی یک قلاب شوک، ادعای جسورانه، آمار دلاری/درصدی یا حقیقت تلخ باشد (هرگز سلام و مقدمه نگیر).
+- پایان (endSec) باید جمله‌ای تمام‌شده و قابل حلقه شدن (Loopable) باشد.
+- در صورت وجود فحش یا لفظ رکیک، بازه نسبی آن را در profanityIntervals برگردان و در transcriptPreview با *** سانسور کن.
+- در youtubeSeo حتماً ۳ تیتر پیشنهادی (titleVariations) کوتاه زیر ۵۵ کاراکتر بدون هشتگ اسپم مثل #ترند یا #شورت تولید کن.
+`.trim();
+
+  const response = await generateContentWithFallback(
+    ai,
+    {
+      model: LITE_MODEL_NAME,
+      contents: prompt,
+      config: {
+        systemInstruction: BRAND_SAFETY_SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        responseSchema: MOMENT_RESPONSE_SCHEMA,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    },
+    45000
+  );
+
+  const parsed = extractJsonObjectSafe<{
+    candidates?: RawGeminiCandidate[];
+  }>(response.text ?? '', 'تحلیل فوق‌سریع زیرنویس اپیزود');
+
+  const normalized = normalizeCandidates(
+    parsed.candidates ?? [],
+    params.episodeId,
+    params.episodeTitle,
+    params.durationSec,
+    params.clippedHistory ?? [],
+    params.portfolioSummary ?? null
+  );
+
+  if (normalized.length === 0) {
+    throw new Error('جیمینای از متن زیرنویس این اپیزود لحظه‌ای استخراج نکرد.');
   }
 
   return normalized;
@@ -1307,14 +1472,14 @@ export async function generateSocialPackWithGemini(params: {
   const response = await generateContentWithFallback(ai, {
     model: MODEL_NAME,
     contents: `
-برای این کلیپ فارسی از سهیل اقتصادی بسته کامل **دوزبانه (فارسی + انگلیسی)** سئو الگوریتم یوتیوب شورتس و اینستاگرام ریلز بساز:
+برای این کلیپ فارسی از سهیل اقتصادی بسته کامل **ضداسپم و دوزبانه (فارسی + انگلیسی)** سئو الگوریتم یوتیوب شورتس و اینستاگرام ریلز بساز:
 تیتر قلاب: ${params.hookHeadline}
 دسته‌بندی: ${params.category}
 متن گفتار: ${params.transcript}
     `.trim(),
     config: {
       systemInstruction:
-        'استراتژیست رشد الگوریتم یوتیوب شورتس و اینستاگرام ریلز برای کانال‌های کلیپ سهیل اقتصادی. هم نسخه فارسی و هم نسخه انگلیسی (titleEn, descriptionEn, hashtagsEn, tagsEn, pinnedCommentEn) را تولید کن تا ویدیو هم مخاطبان فارسی‌زبان و هم ایرانیان خارج از کشور / جستجوی انگلیسی را جذب کند. عنوان کنجکاوکننده زیر ۹۰ کاراکتر، کامنت پین‌شده سوالی برای افزایش ریپلای و ۳ نکته عملی افزایش بازدید (algorithmTips) بده.',
+        'استراتژیست رشد الگوریتم یوتیوب شورتس و اینستاگرام ریلز. ۳ تیتر فارسی پرکلیک و کوتاه (titleVariations — هر کدام حداکثر ۵۵ کاراکتر، بدون هشتگ اسپم مثل #ترند یا #شورت)، توضیحات تمیز فارسی و انگلیسی، حداکثر ۳ تا ۵ هشتگ تخصصی نیچ، کامنت پین‌شده سوالی قوی برای ایجاد بحث در ساعت اول و ۳ نکته عملی افزایش بازدید (algorithmTips) تولید کن.',
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -1322,9 +1487,10 @@ export async function generateSocialPackWithGemini(params: {
         properties: {
           youtubeSeo: {
             type: Type.OBJECT,
-            required: ['title', 'titleEn', 'description', 'descriptionEn', 'pinnedComment', 'pinnedCommentEn', 'tags', 'hashtags', 'hashtagsEn', 'targetAudience'],
+            required: ['title', 'titleVariations', 'titleEn', 'description', 'descriptionEn', 'pinnedComment', 'pinnedCommentEn', 'tags', 'hashtags', 'hashtagsEn', 'targetAudience'],
             properties: {
-              title: { type: Type.STRING },
+              title: { type: Type.STRING, description: 'تیتر اصلی فارسی زیر ۵۵ کاراکتر بدون هشتگ اسپم' },
+              titleVariations: { type: Type.ARRAY, items: { type: Type.STRING }, description: '۳ تیتر پرکلیک فارسی زیر ۵۵ کاراکتر بدون هشتگ اسپم' },
               titleEn: { type: Type.STRING },
               description: { type: Type.STRING },
               descriptionEn: { type: Type.STRING },
@@ -1332,7 +1498,7 @@ export async function generateSocialPackWithGemini(params: {
               pinnedCommentEn: { type: Type.STRING },
               tags: { type: Type.ARRAY, items: { type: Type.STRING } },
               tagsEn: { type: Type.ARRAY, items: { type: Type.STRING } },
-              hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+              hashtags: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'حداکثر ۳ تا ۵ هشتگ نیچ' },
               hashtagsEn: { type: Type.ARRAY, items: { type: Type.STRING } },
               targetAudience: { type: Type.STRING },
               algorithmTips: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -1389,9 +1555,21 @@ export async function generateSocialPackWithGemini(params: {
     youtubeSeo: parsed.youtubeSeo,
     status: 'candidate',
   });
+  const titleVariations = (parsed.youtubeSeo?.titleVariations || [])
+    .map((t) => stripSpamHashtagsFromTitle(t))
+    .filter(Boolean)
+    .slice(0, 3);
   return {
     youtubeSeo: {
-      title: enriched.title,
+      title: stripSpamHashtagsFromTitle(parsed.youtubeSeo?.title || enriched.title),
+      titleVariations:
+        titleVariations.length >= 2
+          ? titleVariations
+          : [
+              stripSpamHashtagsFromTitle(parsed.youtubeSeo?.title || enriched.title),
+              stripSpamHashtagsFromTitle(params.hookHeadline),
+              stripSpamHashtagsFromTitle(`${params.hookHeadline} | نکته مهم`),
+            ].slice(0, 3),
       titleEn: enriched.titleEn,
       description: enriched.description,
       descriptionEn: enriched.descriptionEn,
@@ -1399,8 +1577,10 @@ export async function generateSocialPackWithGemini(params: {
       pinnedCommentEn: enriched.pinnedCommentEn,
       tags: enriched.tags,
       tagsEn: enriched.tagsEn,
-      hashtags: enriched.hashtags,
-      hashtagsEn: enriched.hashtagsEn,
+      hashtags: (parsed.youtubeSeo?.hashtags || enriched.hashtags || [])
+        .filter((h) => !/#(?:ترند|شورت|شورتس|shorts|viral)\b/i.test(h))
+        .slice(0, 5),
+      hashtagsEn: (parsed.youtubeSeo?.hashtagsEn || enriched.hashtagsEn || []).slice(0, 5),
       targetAudience: enriched.targetAudience,
       algorithmTips: enriched.algorithmTips,
       madeForKids: false,
@@ -2287,6 +2467,266 @@ Return JSON evaluating monthly Shorts cadence, realistic retainer pricing (both 
     return baseline;
   }
 }
+
+export interface GeneratedThumbnailResult {
+  outPath: string;
+  prompt: string;
+  usedAi: boolean;
+  modelUsed: string;
+  warning?: string;
+}
+
+const IMAGE_MODEL_CANDIDATES = ['gemini-2.5-flash-image', 'gemini-3.1-flash-lite-image'] as const;
+
+export async function generateViralShortsThumbnail(
+  speakerFramePath: string,
+  clipTopic: string,
+  hookTitleFa: string,
+  outPath: string,
+  subBadge?: string,
+  watermarkHandle?: string,
+  options?: { variant?: 'A' | 'B'; customIdea?: string }
+): Promise<GeneratedThumbnailResult> {
+  if (!fs.existsSync(speakerFramePath)) {
+    throw new Error('فریم مرجع چهره گوینده یافت نشد.');
+  }
+
+  const prompt = buildClickbaitThumbnailPrompt(clipTopic, hookTitleFa, options);
+  const rawAiPath = `${outPath}.raw_ai.png`;
+  const frameBase64 = fs.readFileSync(speakerFramePath).toString('base64');
+
+  let aiSucceeded = false;
+  let modelUsed = 'studio-grade-fallback';
+  let lastErrorMsg = '';
+
+  try {
+    const ai = getAiClient();
+    for (const model of IMAGE_MODEL_CANDIDATES) {
+      try {
+        const interaction = (await withTimeout(
+          ai.interactions.create({
+            model,
+            input: [
+              { type: 'image', data: frameBase64, mime_type: 'image/jpeg' },
+              { type: 'text', text: prompt },
+            ],
+            response_format: { type: 'image', aspect_ratio: '9:16' } as Record<string, unknown>,
+            store: false,
+          } as Parameters<typeof ai.interactions.create>[0]),
+          60000,
+          `تولید تصویر تامبنیل (${model}) به سقف زمان ۶۰ ثانیه رسید.`
+        )) as unknown as {
+          output_image?: { data?: string; mime_type?: string };
+          steps?: Array<{ content?: Array<{ type?: string; data?: string; mime_type?: string }> }>;
+        };
+
+        let imgBase64 = interaction?.output_image?.data || '';
+        if (!imgBase64 && Array.isArray(interaction?.steps)) {
+          for (const step of interaction.steps) {
+            if (!Array.isArray(step?.content)) continue;
+            for (const block of step.content) {
+              if (block?.type === 'image' && block.data) {
+                imgBase64 = block.data;
+                break;
+              }
+            }
+            if (imgBase64) break;
+          }
+        }
+
+        if (imgBase64) {
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(rawAiPath, Buffer.from(imgBase64, 'base64'));
+          aiSucceeded = true;
+          modelUsed = model;
+          break;
+        }
+        lastErrorMsg = `مدل ${model} داده‌ای برای تصویر برنگرداند.`;
+      } catch (err: unknown) {
+        lastErrorMsg = err instanceof Error ? err.message : String(err);
+        console.warn(`[Thumbnail AI] ${model} failed: ${lastErrorMsg}`);
+      }
+    }
+  } catch (err: unknown) {
+    lastErrorMsg = err instanceof Error ? err.message : String(err);
+  }
+
+  try {
+    if (aiSucceeded && fs.existsSync(rawAiPath)) {
+      await compositePersianThumbnailText({
+        baseImgPath: rawAiPath,
+        hookTitleFa,
+        outPath,
+        subBadge,
+        watermarkHandle,
+        applyFallbackStudioGrade: false,
+      });
+      return { outPath, prompt, usedAi: true, modelUsed };
+    }
+
+    await compositePersianThumbnailText({
+      baseImgPath: speakerFramePath,
+      hookTitleFa,
+      outPath,
+      subBadge,
+      watermarkHandle,
+      applyFallbackStudioGrade: true,
+    });
+    return {
+      outPath,
+      prompt,
+      usedAi: false,
+      modelUsed: 'studio-grade-fallback',
+      warning: lastErrorMsg
+        ? `مدل تصویرسازی هوش مصنوعی در دسترس نبود (${formatGeminiErrorFa(lastErrorMsg)})؛ کاور با نورپردازی زمردی/طلایی روی فریم واقعی گوینده ساخته شد.`
+        : 'کاور با نورپردازی زمردی/طلایی روی فریم واقعی گوینده ساخته شد.',
+    };
+  } finally {
+    fs.rmSync(rawAiPath, { force: true });
+  }
+}
+
+export interface ClipChatEditResponse {
+  replyFa: string;
+  hookHeadline?: string;
+  startSec?: number;
+  endSec?: number;
+  settingsPatch?: {
+    dynamicPunchZoom?: boolean;
+    jumpCutSilence?: boolean;
+    flashForwardHook?: boolean;
+    captionPalette?: 'amber_pop' | 'cyan_punch' | 'pure_contrast';
+    captionMotionStyle?: 'word_pop' | 'gold_box' | 'kinetic_bold' | 'clean_static';
+    bannerStyle?: 'cinematic_dark' | 'viral_yellow' | 'modern_glass';
+    audioMode?: 'clean_voice_sfx' | 'voice_sfx_bgm';
+    showCtaOverlays?: boolean;
+    showCallouts?: boolean;
+    prependCoverFrame02s?: boolean;
+  };
+  subtitleEdits?: Array<{
+    id: string;
+    text: string;
+  }>;
+  addCallout?: {
+    startSec: number;
+    endSec: number;
+    text: string;
+    subtext?: string;
+  };
+  applySixProStickers?: boolean;
+}
+
+export async function applyClipChatEditWithGemini(params: {
+  instruction: string;
+  currentTimeSec: number;
+  hookHeadline: string;
+  startSec: number;
+  endSec: number;
+  subtitles: SubtitleSegment[];
+}): Promise<ClipChatEditResponse> {
+  const ai = getAiClient();
+  const compactSubs = params.subtitles.slice(0, 40).map((s) => ({
+    id: s.id,
+    startSec: Math.round(s.startSec * 10) / 10,
+    endSec: Math.round(s.endSec * 10) / 10,
+    text: s.text,
+  }));
+
+  const prompt = `تو تدوینگر ارشد ویدیوهای شورتس ۹:۱۶ استودیو سهیل اقتصادی هستی.
+کاربر می‌خواهد روی این شورتس یک تغییر فوری و دقیق انجام دهد. درخواست کاربر را به یک آبجکت JSON معتبر تبدیل کن.
+قوانین مهم:
+- فقط فیلدهایی را پر کن که کاربر صریحاً درخواست تغییرشان را داده است.
+- اگر کاربر گفت «اینجا» یا «الان» یا «این ثانیه»، منظور ثانیه ${params.currentTimeSec.toFixed(1)} از ابتدای کلیپ است.
+- در replyFa یک پاسخ کوتاه، گرم و شفاف فارسی بنویس که دقیقاً چه تغییری اعمال شد.
+- هرگز متن اضافه بیرون از JSON ننویس.
+
+وضعیت فعلی کلیپ:
+- تیتر بالای ویدیو (hookHeadline): "${params.hookHeadline}"
+- بازه اصلی اپیزود: ${params.startSec.toFixed(1)}s تا ${params.endSec.toFixed(1)}s
+- زمان فعلی پلیر: ${params.currentTimeSec.toFixed(1)}s
+- زیرنویس‌ها: ${JSON.stringify(compactSubs)}
+
+درخواست کاربر:
+"${params.instruction.trim()}"
+
+خروجی فقط JSON با این ساختار اختیاری:
+{
+  "replyFa": "توضیح کوتاه فارسی",
+  "hookHeadline": "تیتر جدید اختیاری",
+  "startSec": 12.5,
+  "endSec": 52.0,
+  "settingsPatch": {
+    "dynamicPunchZoom": true,
+    "jumpCutSilence": true,
+    "flashForwardHook": true,
+    "captionPalette": "amber_pop" | "cyan_punch" | "pure_contrast",
+    "captionMotionStyle": "word_pop" | "gold_box" | "kinetic_bold" | "clean_static",
+    "bannerStyle": "cinematic_dark" | "viral_yellow" | "modern_glass",
+    "audioMode": "clean_voice_sfx" | "voice_sfx_bgm",
+    "showCtaOverlays": true,
+    "showCallouts": true,
+    "prependCoverFrame02s": true
+  },
+  "subtitleEdits": [{ "id": "...", "text": "..." }],
+  "addCallout": { "startSec": 5.0, "endSec": 7.5, "text": "...", "subtext": "..." },
+  "applySixProStickers": true
+}`;
+
+  const interaction = await createInteractionWithFallback(
+    ai,
+    {
+      model: LITE_MODEL_NAME,
+      input: prompt,
+      store: false,
+    },
+    25000
+  );
+
+  const parsed = extractJsonObjectSafe<ClipChatEditResponse>(
+    interaction.output_text || '',
+    'ویرایش هوشمند شورتس'
+  );
+
+  return {
+    replyFa: String(parsed.replyFa || 'تغییر درخواستی روی این شورتس اعمال شد.').trim(),
+    hookHeadline: typeof parsed.hookHeadline === 'string' && parsed.hookHeadline.trim()
+      ? parsed.hookHeadline.trim().slice(0, 90)
+      : undefined,
+    startSec: typeof parsed.startSec === 'number' && Number.isFinite(parsed.startSec)
+      ? Math.max(0, parsed.startSec)
+      : undefined,
+    endSec: typeof parsed.endSec === 'number' && Number.isFinite(parsed.endSec)
+      ? Math.max(5, parsed.endSec)
+      : undefined,
+    settingsPatch: parsed.settingsPatch && typeof parsed.settingsPatch === 'object'
+      ? parsed.settingsPatch
+      : undefined,
+    subtitleEdits: Array.isArray(parsed.subtitleEdits)
+      ? parsed.subtitleEdits
+          .filter((e) => e && typeof e.id === 'string' && typeof e.text === 'string' && e.text.trim())
+          .slice(0, 20)
+      : undefined,
+    addCallout:
+      parsed.addCallout &&
+      typeof parsed.addCallout.text === 'string' &&
+      parsed.addCallout.text.trim()
+        ? {
+            startSec: Math.max(0, Number(parsed.addCallout.startSec) || params.currentTimeSec),
+            endSec: Math.max(
+              (Number(parsed.addCallout.startSec) || params.currentTimeSec) + 1.5,
+              Number(parsed.addCallout.endSec) || params.currentTimeSec + 3
+            ),
+            text: parsed.addCallout.text.trim().slice(0, 48),
+            subtext: typeof parsed.addCallout.subtext === 'string'
+              ? parsed.addCallout.subtext.trim().slice(0, 60)
+              : undefined,
+          }
+        : undefined,
+    applySixProStickers: Boolean(parsed.applySixProStickers),
+  };
+}
+
+
 
 
 

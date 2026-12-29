@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildPartialRecoveryPlan,
   computeOverallQueuePercent,
   computeRemainingAutopilotClips,
   computeThroughputStats,
   formatBytesFa,
   formatEtaFa,
   formatSpeedFa,
+  runParallelPoolQueue,
   runSequentialQueue,
 } from './autopilotQueue';
 
@@ -201,4 +203,88 @@ test('computeRemainingAutopilotClips skips downloaded clips and resumes at first
   );
   assert.equal(nonContiguous.resumeFromIndex, 1);
 });
+
+test('runSequentialQueue circuit breaker stops early after consecutive failures and skips remaining tasks', async () => {
+  const executed: string[] = [];
+  const res = await runSequentialQueue(
+    [
+      { id: 'f1', label: '۱', stage: 'برش' },
+      { id: 'f2', label: '۲', stage: 'برش' },
+      { id: 'f3', label: '۳', stage: 'برش' },
+      { id: 'f4', label: '۴', stage: 'برش' },
+    ],
+    async (task) => {
+      executed.push(task.id);
+      throw new Error('ECONNREFUSED 127.0.0.1:8787');
+    },
+    { retries: 1, smartRetryOnlyTransient: true, circuitBreakerThreshold: 2 }
+  );
+
+  // Fatal ECONNREFUSED should NOT waste retries, and circuit breaker opens after f2
+  assert.deepEqual(executed, ['f1', 'f2']);
+  assert.equal(res.circuitOpened, true);
+  assert.deepEqual(res.failedIds, ['f1', 'f2']);
+  assert.deepEqual(res.skippedIds, ['f3', 'f4']);
+  assert.equal(res.metrics.failedCount, 2);
+  assert.equal(res.metrics.skippedCount, 2);
+});
+
+test('runParallelPoolQueue maximizes throughput, preserves FIFO result order, and reports partial success', async () => {
+  let active = 0;
+  let maxActive = 0;
+  const settled: string[] = [];
+
+  const res = await runParallelPoolQueue(
+    [
+      { id: 'p1', label: '۱', stage: 'AI' },
+      { id: 'p2', label: '۲', stage: 'AI' },
+      { id: 'p3', label: '۳', stage: 'AI' },
+    ],
+    async (task) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, task.id === 'p1' ? 40 : 15));
+      active -= 1;
+      if (task.id === 'p2') {
+        throw new Error('API_KEY_INVALID');
+      }
+      return `done:${task.id}`;
+    },
+    {
+      concurrency: 2,
+      retries: 1,
+      smartRetryOnlyTransient: true,
+      onItemSettled: ({ id }) => settled.push(id),
+    }
+  );
+
+  assert.equal(maxActive, 2);
+  assert.equal(res.partialSuccess, true);
+  assert.deepEqual(res.completedIds, ['p1', 'p3']);
+  assert.deepEqual(res.failedIds, ['p2']);
+  assert.deepEqual(
+    res.results.map((r) => r.id),
+    ['p1', 'p2', 'p3']
+  );
+  assert.equal(settled.length, 3);
+  assert.equal(res.metrics.completedCount, 2);
+});
+
+test('buildPartialRecoveryPlan excludes completed clips and queues pending before failed', () => {
+  const clips = [
+    { id: 'c1', label: 'ok' },
+    { id: 'c2', label: 'failed' },
+    { id: 'c3', label: 'pending' },
+  ];
+  const plan = buildPartialRecoveryPlan({
+    rankedClips: clips,
+    downloadedSourcesByClipId: { c1: { sourceId: 's1' } },
+    failedClipIds: ['c2'],
+  });
+  assert.equal(plan.canRecover, true);
+  assert.deepEqual(plan.completedClips.map((c) => c.id), ['c1']);
+  assert.deepEqual(plan.recoveryQueue.map((c) => c.id), ['c3', 'c2']);
+  assert.ok(plan.summaryFa.includes('1'));
+});
+
 

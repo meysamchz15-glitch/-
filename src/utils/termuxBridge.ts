@@ -3,6 +3,10 @@ import {
   type DownloadProgressSnapshot,
   type SpeedSample,
 } from './autopilotQueue';
+import {
+  diagnoseErrorText,
+  type ErrorDiagnosis,
+} from './errorKnowledge';
 import type {
   SmartKeyframeItem,
   TermuxDownloadProgress,
@@ -29,6 +33,10 @@ export interface DirectBridgeProbeResult {
   latencyMs: number;
   version?: number;
   cors?: boolean;
+  hasCookies?: boolean;
+  cookiePath?: string | null;
+  localOnlyMode?: boolean;
+  storageDisplay?: string;
   error?: string;
 }
 
@@ -219,6 +227,10 @@ export async function probeTermuxEndpointDirect(
       ok?: boolean;
       version?: number;
       cors?: boolean;
+      hasCookies?: boolean;
+      cookiePath?: string | null;
+      localOnlyMode?: boolean;
+      storageDisplay?: string;
     } | null;
     if (!data?.ok) {
       return {
@@ -234,6 +246,10 @@ export async function probeTermuxEndpointDirect(
       latencyMs,
       version: typeof data.version === 'number' ? data.version : undefined,
       cors: Boolean(data.cors),
+      hasCookies: typeof data.hasCookies === 'boolean' ? data.hasCookies : undefined,
+      cookiePath: data.cookiePath ?? null,
+      localOnlyMode: Boolean(data.localOnlyMode),
+      storageDisplay: typeof data.storageDisplay === 'string' ? data.storageDisplay : undefined,
     };
   } catch (err) {
     return {
@@ -1419,3 +1435,640 @@ export async function saveClipSectionToPhoneViaTermuxDirect(params: {
     storageDir: parsed.storageDir || 'Download/SoheilShorts/Clips',
   };
 }
+
+export interface TermuxCaptionsResult {
+  ok: boolean;
+  lang?: string;
+  vtt?: string;
+  text: string;
+  segments: Array<{ startSec: number; endSec: number; text: string }>;
+}
+
+export async function fetchTermuxCaptionsFromUrlDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  youtubeUrl: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<TermuxCaptionsResult> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const endpoint = `${cleanBase}/captions?url=${encodeURIComponent(params.youtubeUrl)}`;
+  const timeoutMs = params.timeoutMs ?? 40000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException('زمان دریافت زیرنویس از Termux به پایان رسید.', 'TimeoutError'));
+  }, timeoutMs);
+  const onParentAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal) {
+    if (params.signal.aborted) {
+      clearTimeout(timer);
+      controller.abort(params.signal.reason);
+    } else {
+      params.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+  }
+  try {
+    const res = await fetch(endpoint, {
+      headers: { 'x-pairing-code': params.pairingCode },
+      signal: controller.signal,
+    });
+    const txt = await res.text().catch(() => '');
+    let parsed: Partial<TermuxCaptionsResult> & { error?: string } = {};
+    try {
+      parsed = JSON.parse(txt);
+    } catch {}
+    if (!res.ok || !parsed.ok || (!parsed.text && !parsed.vtt)) {
+      throw new Error(parsed.error || `دریافت زیرنویس از Termux ناموفق بود (HTTP ${res.status})`);
+    }
+    return {
+      ok: true,
+      lang: parsed.lang,
+      vtt: parsed.vtt,
+      text: parsed.text || '',
+      segments: Array.isArray(parsed.segments) ? parsed.segments : [],
+    };
+  } finally {
+    clearTimeout(timer);
+    if (params.signal) params.signal.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export interface TermuxCookieValidationResult {
+  ok: boolean;
+  valid: boolean;
+  cookiePath?: string;
+  title?: string;
+  reason?: string;
+}
+
+export async function validateTermuxCookiesDirect(params: {
+  baseUrl: string;
+  pairingCode: string;
+  youtubeUrl?: string;
+  timeoutMs?: number;
+}): Promise<TermuxCookieValidationResult> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const query = params.youtubeUrl
+    ? `?url=${encodeURIComponent(params.youtubeUrl)}`
+    : '';
+  const res = await fetch(`${cleanBase}/validate-cookies${query}`, {
+    method: 'POST',
+    headers: { 'x-pairing-code': params.pairingCode },
+    signal: AbortSignal.timeout(params.timeoutMs ?? 35000),
+  });
+  const txt = await res.text().catch(() => '');
+  let parsed: Partial<TermuxCookieValidationResult> & { error?: string } = {};
+  try {
+    parsed = JSON.parse(txt);
+  } catch {}
+  if (!res.ok) {
+    throw new Error(parsed.reason || parsed.error || `خطای تست کوکی‌ها (HTTP ${res.status})`);
+  }
+  return {
+    ok: true,
+    valid: Boolean(parsed.valid),
+    cookiePath: parsed.cookiePath,
+    title: parsed.title,
+    reason: parsed.reason,
+  };
+}
+
+// ── User-Friendly No-Tunnel & Termux Disconnect Recovery Guides ───────────────
+
+export type TermuxRecoveryScenario =
+  | 'healthy_local'
+  | 'healthy_tunnel'
+  | 'port_busy'
+  | 'outdated_bridge'
+  | 'cookies_missing'
+  | 'storage_permission'
+  | 'tunnel_proxy_blocked'
+  | 'tunnel_dns_dead'
+  | 'timeout_or_stall'
+  | 'vpn_or_chrome_block'
+  | 'bridge_stopped';
+
+export interface TermuxQuickCommand {
+  id: string;
+  label: string;
+  command: string;
+  note: string;
+}
+
+export interface TermuxRecoveryGuide {
+  scenario: TermuxRecoveryScenario;
+  tone: 'ok' | 'warn' | 'err';
+  badgeFa: string;
+  titleFa: string;
+  summaryFa: string;
+  noTunnelTipFa: string;
+  stepsFa: string[];
+  commands: TermuxQuickCommand[];
+  diagnosis?: ErrorDiagnosis;
+}
+
+export const TERMUX_RECOVERY_COMMANDS = {
+  startNoTunnel: 'NO_TUNNEL=1 bash ~/soheil.sh',
+  startNoTunnelWakeLock: 'termux-wake-lock; NO_TUNNEL=1 bash ~/soheil.sh',
+  freePortAndRestart: 'pkill -f bridge.mjs; NO_TUNNEL=1 bash ~/soheil.sh',
+  checkHealthLocal: 'curl -s http://127.0.0.1:8787/health',
+  checkCookies: 'ls -lh /sdcard/Download/cookies.txt ~/cookies.txt 2>&1',
+  grantStorage: 'termux-setup-storage',
+  updateYtDlp: 'pip install -U yt-dlp && yt-dlp --version',
+  cleanTempOutputs: 'rm -f ~/outputs/*.part ~/outputs/*.ytdl && ls -lh ~/outputs/',
+} as const;
+
+/**
+ * Classifies any raw Termux / bridge error using the central error knowledge base.
+ */
+export function diagnoseTermuxBridgeError(err: unknown): ErrorDiagnosis {
+  return diagnoseErrorText(err, { source: 'termux' });
+}
+
+/**
+ * Returns true when running on the same Android phone where NO_TUNNEL=1 avoids
+ * Cloudflare Tunnel disconnects, DNS expiry, and proxy 502 errors completely.
+ */
+export function shouldRecommendNoTunnel(params: {
+  localDirectReachable?: boolean;
+  serverTechnicalCode?: string;
+  latencyMs?: number;
+  hasTunnelUrl?: boolean;
+}): boolean {
+  if (params.localDirectReachable) return true;
+  if (params.serverTechnicalCode?.startsWith('PROXY_')) return true;
+  if (params.serverTechnicalCode === 'ENOTFOUND' || params.serverTechnicalCode === 'ECONNRESET') {
+    return true;
+  }
+  if (typeof params.latencyMs === 'number' && params.latencyMs > 450) return true;
+  return !params.hasTunnelUrl;
+}
+
+/**
+ * Builds a calm, step-by-step Persian recovery guide tailored to the exact
+ * Termux / No-Tunnel disconnect state so non-technical users can recover in 10 seconds.
+ */
+export function buildNoTunnelRecoveryGuide(params: {
+  localDirect?: DirectBridgeProbeResult | null;
+  browserTunnel?: DirectBridgeProbeResult | null;
+  serverOnline?: boolean;
+  serverTechnicalCode?: string;
+  lastErrorText?: string | null;
+  hasCookies?: boolean;
+  bridgeVersion?: number;
+  minRecommendedVersion?: number;
+}): TermuxRecoveryGuide {
+  const minVer = params.minRecommendedVersion ?? 7;
+  const errText = [
+    params.lastErrorText || '',
+    params.localDirect?.error || '',
+    params.serverTechnicalCode || '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+  const diag = errText ? diagnoseTermuxBridgeError(errText) : undefined;
+  const effectiveVersion = params.bridgeVersion ?? params.localDirect?.version ?? params.browserTunnel?.version;
+  const effectiveCookies = params.hasCookies ?? params.localDirect?.hasCookies ?? params.browserTunnel?.hasCookies;
+
+  const baseNoTunnelCmd: TermuxQuickCommand = {
+    id: 'cmd-no-tunnel-wake',
+    label: 'اجرای مستقیم بدون تونل (پیشنهادی)',
+    command: TERMUX_RECOVERY_COMMANDS.startNoTunnelWakeLock,
+    note: 'بدون نیاز به تونل کلادفلر؛ پینگ صفر و جلوگیری از خاموش شدن Termux در پس‌زمینه.',
+  };
+
+  const healthCheckCmd: TermuxQuickCommand = {
+    id: 'cmd-check-local',
+    label: 'بررسی زنده پورت محلی',
+    command: TERMUX_RECOVERY_COMMANDS.checkHealthLocal,
+    note: 'اگر ok:true برگرداند، یعنی Termux روی گوشی آماده و سالم است.',
+  };
+
+  // 1. Healthy local direct connection
+  if (params.localDirect?.reachable) {
+    if (typeof effectiveVersion === 'number' && effectiveVersion < minVer) {
+      return {
+        scenario: 'outdated_bridge',
+        tone: 'warn',
+        badgeFa: `متصل (نسخه قدیمی v${effectiveVersion})`,
+        titleFa: 'اتصال مستقیم برقرار است ولی پل نیاز به آپدیت دارد',
+        summaryFa: 'برای دریافت زیرنویس فوق‌سریع و بررسی خودکار کوکی، نسخه جدید اسکریپت Termux را یک‌بار اجرا کنید.',
+        noTunnelTipFa: 'حالت بدون تونل (NO_TUNNEL=1) فعال و سریع است.',
+        stepsFa: [
+          'پنجره «اتصال گوشی» را باز کن و دستور نصب نسخه جدید را کپی کن.',
+          'یک‌بار در Termux اجرا کن تا bridge به نسخه جدید ارتقا یابد.',
+          'دوباره روی «تست مجدد» بزن.',
+        ],
+        commands: [baseNoTunnelCmd, healthCheckCmd],
+        diagnosis: diag,
+      };
+    }
+
+    if (effectiveCookies === false) {
+      return {
+        scenario: 'cookies_missing',
+        tone: 'warn',
+        badgeFa: 'متصل · بدون کوکی',
+        titleFa: 'پل Termux وصل است، اما فایل cookies.txt پیدا نشد',
+        summaryFa: 'برای جلوگیری از خطای ربات یوتیوب، فایل cookies.txt باید در پوشه Download گوشی باشد.',
+        noTunnelTipFa: `اتصال مستقیم روی 127.0.0.1:8787 فعال است (${params.localDirect.latencyMs}ms).`,
+        stepsFa: [
+          'مطمئن شو فایل دقیقاً با نام cookies.txt در پوشه Download گوشی ذخیره شده است.',
+          'اگر Termux اجازه دسترسی به حافظه ندارد، دستور termux-setup-storage را بزن.',
+          'با دستور زیر وجود فایل را چک کن و دکمه «تست کوکی‌ها» را بزن.',
+        ],
+        commands: [
+          {
+            id: 'cmd-check-cookies',
+            label: 'بررسی فایل cookies.txt',
+            command: TERMUX_RECOVERY_COMMANDS.checkCookies,
+            note: 'نباید پیام No such file یا حجم 0 نمایش دهد.',
+          },
+          {
+            id: 'cmd-storage',
+            label: 'اجازه دسترسی به حافظه گوشی',
+            command: TERMUX_RECOVERY_COMMANDS.grantStorage,
+            note: 'در پنجره اندروید روی Allow بزنید.',
+          },
+        ],
+        diagnosis: diag,
+      };
+    }
+
+    return {
+      scenario: 'healthy_local',
+      tone: 'ok',
+      badgeFa: `آنلاین مستقیم · ${params.localDirect.latencyMs}ms`,
+      titleFa: 'اتصال بدون تونل سالم و آماده است',
+      summaryFa: 'استودیو مستقیم به Termux روی همین گوشی وصل است؛ بدون نیاز به تونل کلادفلر یا پروکسی.',
+      noTunnelTipFa: 'برای قطع نشدن در طول کار، فقط نوتیفیکیشن Termux را نبندید.',
+      stepsFa: [
+        'اگر هنگام برش طولانی اتصال کند شد، اینترنت/VPN را ثابت نگه دارید.',
+        'برای پیشگیری از خواب رفتن گوشی می‌توانید termux-wake-lock را فعال نگه دارید.',
+      ],
+      commands: [healthCheckCmd],
+    };
+  }
+
+  // 2. Tunnel is online while local direct isn't
+  if (params.browserTunnel?.reachable || params.serverOnline) {
+    return {
+      scenario: 'healthy_tunnel',
+      tone: 'ok',
+      badgeFa: 'متصل از طریق تونل',
+      titleFa: 'پل Termux از طریق تونل کلادفلر متصل است',
+      summaryFa: 'اگر استودیو را روی همان گوشی باز کرده‌اید، با NO_TUNNEL=1 سرعت خیلی بیشتر و بدون قطعی می‌گیرید.',
+      noTunnelTipFa: 'اتصال مستقیم 127.0.0.1:8787 هیچ وابستگی به کلادفلر و DNS ندارد.',
+      stepsFa: [
+        'برای کار روی کامپیوتر دیگر: همین تونل فعلی را حفظ کنید.',
+        'برای کار روی همان گوشی: دستور بدون تونل را اجرا کنید تا پینگ زیر ۱۰۰ms شود.',
+      ],
+      commands: [baseNoTunnelCmd],
+    };
+  }
+
+  // 3. Specific offline error classifications
+  if (diag?.ruleId === 'termux_port_busy') {
+    return {
+      scenario: 'port_busy',
+      tone: 'err',
+      badgeFa: 'پورت 8787 اشغال است',
+      titleFa: 'نسخه قبلی پل هنوز روی پورت 8787 گیر کرده است',
+      summaryFa: 'کافی است فرآیند قبلی بسته شود و پل No-Tunnel دوباره روشن شود.',
+      noTunnelTipFa: 'این خطا معمولاً بعد از ریستارت ناگهانی یا اجرای دوباره اسکریپت رخ می‌دهد.',
+      stepsFa: [
+        'دستور آزادسازی پورت و اجرای مجدد را در Termux کپی و اجرا کن.',
+        'منتظر بمان پیام آماده شدن روی 127.0.0.1:8787 نمایش داده شود.',
+        'در استودیو روی «تست مجدد اتصال» بزن.',
+      ],
+      commands: [
+        {
+          id: 'cmd-kill-port',
+          label: 'بستن نسخه قبلی و اجرای تازه',
+          command: TERMUX_RECOVERY_COMMANDS.freePortAndRestart,
+          note: 'پورت 8787 را تمیز می‌کند و بلافاصله حالت بدون تونل را بالا می‌آورد.',
+        },
+        healthCheckCmd,
+      ],
+      diagnosis: diag,
+    };
+  }
+
+  if (diag?.ruleId === 'termux_storage_permission') {
+    return {
+      scenario: 'storage_permission',
+      tone: 'err',
+      badgeFa: 'عدم دسترسی حافظه',
+      titleFa: 'Termux اجازه خواندن پوشه Download را ندارد',
+      summaryFa: 'بدون این دسترسی نه کوکی‌ها خوانده می‌شوند و نه ویدیوها ذخیره.',
+      noTunnelTipFa: 'این تنظیم فقط یک‌بار روی هر گوشی انجام می‌شود.',
+      stepsFa: [
+        'دستور دسترسی حافظه را در Termux بزن و گزینه Allow را تایید کن.',
+        'سپس پل No-Tunnel را دوباره اجرا کن.',
+      ],
+      commands: [
+        {
+          id: 'cmd-grant-storage',
+          label: 'فعال‌سازی دسترسی حافظه',
+          command: TERMUX_RECOVERY_COMMANDS.grantStorage,
+          note: 'پنجره اجازه اندروید را روی Allow قرار دهید.',
+        },
+        baseNoTunnelCmd,
+      ],
+      diagnosis: diag,
+    };
+  }
+
+  if (diag?.ruleId === 'cookies_expired_or_bot') {
+    return {
+      scenario: 'cookies_missing',
+      tone: 'err',
+      badgeFa: 'خطای کوکی / ربات یوتیوب',
+      titleFa: 'کوکی‌های یوتیوب منقضی شده‌اند یا پیدا نشدند',
+      summaryFa: 'یوتیوب درخواست را ربات تشخیص داده است؛ با فایل cookies.txt تازه مشکل برطرف می‌شود.',
+      noTunnelTipFa: 'در کنار کوکی سالم، از حالت No-Tunnel روی همین گوشی استفاده کنید.',
+      stepsFa: [
+        'فایل cookies.txt تازه را در /sdcard/Download/cookies.txt ذخیره کن.',
+        'در Termux وجود فایل را با دستور زیر بررسی کن.',
+        'برگرد و دکمه «تست کوکی‌ها» را بزن.',
+      ],
+      commands: [
+        {
+          id: 'cmd-check-cookies',
+          label: 'بررسی فایل کوکی در Termux',
+          command: TERMUX_RECOVERY_COMMANDS.checkCookies,
+          note: 'مطمئن شو حجم فایل بیشتر از صفر است.',
+        },
+        {
+          id: 'cmd-update-ytdlp',
+          label: 'آپدیت yt-dlp برای سازگاری با یوتیوب',
+          command: TERMUX_RECOVERY_COMMANDS.updateYtDlp,
+          note: 'خطاهای جدید یوتیوب را برطرف می‌کند.',
+        },
+      ],
+      diagnosis: diag,
+    };
+  }
+
+  if (diag?.ruleId === 'tunnel_proxy_blocked' || params.serverTechnicalCode?.startsWith('PROXY_')) {
+    return {
+      scenario: 'tunnel_proxy_blocked',
+      tone: 'warn',
+      badgeFa: 'خطای پروکسی تونل (502/503)',
+      titleFa: 'تونل کلادفلر قطع شده — روی همین گوشی اصلاً لازم نیست!',
+      summaryFa: 'سرور ابری نتوانست از پروکسی به تونل وصل شود. حالت مستقیم NO_TUNNEL=1 بدون تونل و بدون قطعی کار می‌کند.',
+      noTunnelTipFa: 'با NO_TUNNEL=1 مرورگر کروم مستقیم با 127.0.0.1:8787 حرف می‌زند.',
+      stepsFa: [
+        'در Termux دستور اجرای مستقیم بدون تونل را بزن.',
+        'برگرد به همین تب کروم و روی «تست مجدد اتصال» بزن.',
+        'اگر از کامپیوتر دیگر کار می‌کنی، تونل جدید را از پنجره اتصال ثبت کن.',
+      ],
+      commands: [baseNoTunnelCmd, healthCheckCmd],
+      diagnosis: diag,
+    };
+  }
+
+  if (diag?.ruleId === 'tunnel_dns_dead' || params.serverTechnicalCode === 'ENOTFOUND') {
+    return {
+      scenario: 'tunnel_dns_dead',
+      tone: 'err',
+      badgeFa: 'لینک تونل منقضی شده',
+      titleFa: 'آدرس قبلی trycloudflare دیگر فعال نیست',
+      summaryFa: 'هر بار کلادفلر ریستارت می‌شود لینک قبلی می‌میرد. روی همان گوشی از حالت No-Tunnel استفاده کن.',
+      noTunnelTipFa: 'در حالت No-Tunnel دیگر نیازی به کپی کردن لینک تونل نداری!',
+      stepsFa: [
+        'روی همین گوشی فقط دستور NO_TUNNEL=1 را بزن.',
+        'کروم به‌صورت خودکار به آدرس ثابت 127.0.0.1:8787 وصل می‌شود.',
+      ],
+      commands: [baseNoTunnelCmd, healthCheckCmd],
+      diagnosis: diag,
+    };
+  }
+
+  if (diag?.ruleId === 'termux_timeout_or_stall') {
+    return {
+      scenario: 'timeout_or_stall',
+      tone: 'warn',
+      badgeFa: 'کندی / توقف موقت',
+      titleFa: 'دریافت دیتا از Termux متوقف یا کند شد',
+      summaryFa: 'معمولاً به خاطر خواب رفتن اندروید روی Termux، تغییر VPN یا سنگین بودن فایل کامل است.',
+      noTunnelTipFa: 'حالت بدون تونل و قفل بیداری (termux-wake-lock) بهترین پایداری را می‌دهد.',
+      stepsFa: [
+        'Termux را یک‌بار باز کن و مطمئن شو کرش نکرده و قفل بیداری فعال است.',
+        'VPN را موقتاً ثابت نگه دار و روی «تست مجدد اتصال» بزن.',
+        'فایل‌های نیمه‌تمام (.part) را اگر هست پاک کن و فقط کلیپ‌های باقی‌مانده را ادامه بده.',
+      ],
+      commands: [
+        baseNoTunnelCmd,
+        {
+          id: 'cmd-clean-tmp',
+          label: 'پاکسازی دانلودهای ناقص',
+          command: TERMUX_RECOVERY_COMMANDS.cleanTempOutputs,
+          note: 'فایل‌های خراب .part و .ytdl را حذف می‌کند.',
+        },
+      ],
+      diagnosis: diag,
+    };
+  }
+
+  if (diag?.ruleId === 'network_reset_or_vpn' || diag?.ruleId === 'tls_cert_error') {
+    return {
+      scenario: 'vpn_or_chrome_block',
+      tone: 'warn',
+      badgeFa: 'قطع اتصال شبکه / VPN',
+      titleFa: 'اتصال با تغییر VPN یا مسدودیت مرورگر قطع شد',
+      summaryFa: 'در کروم اندروید اگر VPN روی حالت خاصی باشد ممکن است به 127.0.0.1 یا تونل اجازه ندهد.',
+      noTunnelTipFa: 'حالت No-Tunnel روی همین گوشی از دسترس‌پذیرترین مسیر مرورگر استفاده می‌کند.',
+      stepsFa: [
+        'در کروم، مطمئن شو صفحه استودیو را در همان گوشی باز کرده‌ای که Termux اجراست.',
+        'اگر VPN قابلیت Bypass LAN / Local Network دارد، آن را روشن کن.',
+        'دستور زیر را در Termux بزن تا ببینی روی خود گوشی پاسخ می‌دهد یا نه.',
+      ],
+      commands: [healthCheckCmd, baseNoTunnelCmd],
+      diagnosis: diag,
+    };
+  }
+
+  // Default: bridge is simply not running or stopped in background
+  return {
+    scenario: 'bridge_stopped',
+    tone: 'warn',
+    badgeFa: 'پل No-Tunnel آفلاین است',
+    titleFa: 'Termux روی این گوشی پاسخ نمی‌دهد (127.0.0.1:8787)',
+    summaryFa: 'برنامه Termux بسته شده، در پس‌زمینه توسط اندروید متوقف شده یا هنوز اجرا نشده است.',
+    noTunnelTipFa: 'وقتی روی همین گوشی کار می‌کنی اصلاً به تونل کلادفلر نیاز نداری؛ همین یک دستور کافی است.',
+    stepsFa: [
+      'اپلیکیشن Termux را باز کن و دستور زیر را اجرا کن.',
+      'اجازه نده گوشی تنظیمات Battery Optimization را روی Termux سختگیرانه ببندد (حالت Unrestricted).',
+      'پس از نمایش پیام Ready، برگرد به استودیو و «تست مجدد اتصال» را بزن.',
+    ],
+    commands: [
+      baseNoTunnelCmd,
+      {
+        id: 'cmd-free-port-fallback',
+        label: 'اگر خطای پورت مشغول (EADDRINUSE) دیدی',
+        command: TERMUX_RECOVERY_COMMANDS.freePortAndRestart,
+        note: 'نسخه قبلی را می‌بندد و پل تازه را بالا می‌آورد.',
+      },
+      healthCheckCmd,
+    ],
+    diagnosis: diag,
+  };
+}
+
+export interface TermuxPreflightResult {
+  ok: boolean;
+  bridgeBase: string | null;
+  mode: BridgeConnectionMode;
+  pairingValid: boolean;
+  hasCookies: boolean | null;
+  version: number | null;
+  warnings: string[];
+  errorFa?: string;
+  recoveryGuide: TermuxRecoveryGuide;
+}
+
+/**
+ * Fast pre-flight check (typically <1.5s) executed BEFORE autopilot starts.
+ * Catches offline Termux, mismatched pairingCode (stale ~/soheil.sh),
+ * outdated bridge version (<v7), and missing cookies.txt upfront instead of
+ * failing after a 150s timeout.
+ */
+export async function runTermuxPreflightCheck(params: {
+  pairingCode: string;
+  tunnelUrl?: string;
+  requireCookies?: boolean;
+  localTimeoutMs?: number;
+  tunnelTimeoutMs?: number;
+}): Promise<TermuxPreflightResult> {
+  const warnings: string[] = [];
+  const probe = await probeTermuxWithAutoFallback({
+    tunnelUrl: params.tunnelUrl,
+    localTimeoutMs: params.localTimeoutMs ?? 1100,
+    tunnelTimeoutMs: params.tunnelTimeoutMs ?? 2500,
+  });
+
+  const hit =
+    probe.preferredMode === 'local_direct'
+      ? probe.localDirect
+      : probe.preferredMode === 'browser_tunnel'
+        ? probe.browserTunnel
+        : null;
+
+  if (!hit?.reachable) {
+    const guide = buildNoTunnelRecoveryGuide({
+      localDirect: probe.localDirect,
+      browserTunnel: probe.browserTunnel,
+      serverOnline: false,
+    });
+    return {
+      ok: false,
+      bridgeBase: null,
+      mode: 'offline',
+      pairingValid: false,
+      hasCookies: null,
+      version: null,
+      warnings,
+      errorFa:
+        'پل Termux روی گوشی پاسخ نمی‌دهد. ابتدا در Termux دستور NO_TUNNEL=1 bash ~/soheil.sh را اجرا کنید و دوباره بزنید.',
+      recoveryGuide: guide,
+    };
+  }
+
+  const version = typeof hit.version === 'number' ? hit.version : null;
+  const hasCookies = typeof hit.hasCookies === 'boolean' ? hit.hasCookies : null;
+
+  // Verify pairingCode immediately via lightweight /files endpoint (zero yt-dlp delay)
+  let pairingValid = true;
+  if (!params.pairingCode || !params.pairingCode.trim()) {
+    pairingValid = false;
+  } else {
+    try {
+      const authRes = await fetch(
+        `${hit.baseUrl.replace(/\/+$/, '')}/files?code=${encodeURIComponent(params.pairingCode)}`,
+        {
+          headers: { 'x-pairing-code': params.pairingCode },
+          signal: AbortSignal.timeout(3500),
+        }
+      );
+      if (authRes.status === 401 || authRes.status === 403) {
+        pairingValid = false;
+      }
+    } catch {
+      // Transient fetch hiccup right after health ok — don't falsely fail auth
+      warnings.push('بررسی سریع کد جفت‌سازی با مکث شبکه مواجه شد.');
+    }
+  }
+
+  if (!pairingValid) {
+    const guide = buildNoTunnelRecoveryGuide({
+      localDirect: probe.localDirect,
+      browserTunnel: probe.browserTunnel,
+      bridgeVersion: version ?? undefined,
+      hasCookies: hasCookies ?? undefined,
+      lastErrorText: 'کد جفت‌سازی Termux مطابقت ندارد (403). نسخه جدید ~/soheil.sh را نصب کنید.',
+    });
+    return {
+      ok: false,
+      bridgeBase: hit.baseUrl,
+      mode: probe.preferredMode,
+      pairingValid: false,
+      hasCookies,
+      version,
+      warnings,
+      errorFa:
+        'کد جفت‌سازی اسکریپت Termux قدیمی است و با سرور فعلی نمی‌خواند. یک‌بار از پنجره «اتصال گوشی» اسکریپت جدید را کپی و در Termux اجرا کنید.',
+      recoveryGuide: guide,
+    };
+  }
+
+  if (version !== null && version < 7) {
+    warnings.push(
+      `نسخه پل Termux شما قدیمی است (v${version}). برای زیرنویس فوق‌سریع و ثبات بیشتر، اسکریپت v7 را اجرا کنید.`
+    );
+  }
+
+  if (hasCookies === false) {
+    const msg =
+      'فایل cookies.txt در /sdcard/Download/cookies.txt پیدا نشد؛ ممکن است یوتیوب درخواست را ربات تشخیص دهد.';
+    if (params.requireCookies) {
+      const guide = buildNoTunnelRecoveryGuide({
+        localDirect: probe.localDirect,
+        browserTunnel: probe.browserTunnel,
+        bridgeVersion: version ?? undefined,
+        hasCookies: false,
+        lastErrorText: msg,
+      });
+      return {
+        ok: false,
+        bridgeBase: hit.baseUrl,
+        mode: probe.preferredMode,
+        pairingValid: true,
+        hasCookies: false,
+        version,
+        warnings,
+        errorFa: msg,
+        recoveryGuide: guide,
+      };
+    }
+    warnings.push(msg);
+  }
+
+  return {
+    ok: true,
+    bridgeBase: hit.baseUrl,
+    mode: probe.preferredMode,
+    pairingValid: true,
+    hasCookies,
+    version,
+    warnings,
+    recoveryGuide: buildNoTunnelRecoveryGuide({
+      localDirect: probe.localDirect,
+      browserTunnel: probe.browserTunnel,
+      bridgeVersion: version ?? undefined,
+      hasCookies: hasCookies ?? undefined,
+    }),
+  };
+}
+
+
